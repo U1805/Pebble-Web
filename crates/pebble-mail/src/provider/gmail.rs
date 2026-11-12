@@ -15,6 +15,32 @@ use pebble_core::{
 
 const GMAIL_API_BASE: &str = "https://www.googleapis.com/gmail/v1/users/me";
 
+fn gmail_list_messages_url(
+    label_id: &str,
+    max_results: u32,
+    page_token: Option<&str>,
+    sync_since: Option<i64>,
+) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(&format!("{GMAIL_API_BASE}/messages"))
+        .map_err(|e| PebbleError::Network(format!("Build Gmail list URL: {e}")))?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("labelIds", label_id);
+        query.append_pair("maxResults", &max_results.to_string());
+        if let Some(token) = page_token {
+            query.append_pair("pageToken", token);
+        }
+        if let Some(since) = sync_since {
+            query.append_pair("q", &format!("after:{since}"));
+        }
+    }
+    Ok(url)
+}
+
+fn gmail_message_metadata_url(gmail_id: &str) -> String {
+    format!("{GMAIL_API_BASE}/messages/{gmail_id}?format=minimal")
+}
+
 // ---------------------------------------------------------------------------
 // Gmail API response types (internal)
 // ---------------------------------------------------------------------------
@@ -142,6 +168,13 @@ pub struct GmailFetchedMessage {
     pub attachments: Vec<AttachmentData>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+pub struct GmailMessageMetadata {
+    pub id: String,
+    #[serde(rename = "labelIds", default)]
+    pub label_ids: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 struct GmailAttachmentDescriptor {
     filename: String,
@@ -160,6 +193,8 @@ struct GmailAttachmentDescriptor {
 pub struct GmailProvider {
     client: Client,
     access_token: RwLock<String>,
+    #[cfg(test)]
+    test_api_endpoint: RwLock<Option<String>>,
 }
 
 impl GmailProvider {
@@ -167,6 +202,8 @@ impl GmailProvider {
         Self {
             client: http_client_with_proxy(None).expect("failed to build Gmail HTTP client"),
             access_token: RwLock::new(access_token),
+            #[cfg(test)]
+            test_api_endpoint: RwLock::new(None),
         }
     }
 
@@ -174,6 +211,8 @@ impl GmailProvider {
         Ok(Self {
             client: http_client_with_proxy(proxy.as_ref())?,
             access_token: RwLock::new(access_token),
+            #[cfg(test)]
+            test_api_endpoint: RwLock::new(None),
         })
     }
 
@@ -188,7 +227,43 @@ impl GmailProvider {
             .clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_test_api_endpoint(&self, endpoint: String) {
+        *self
+            .test_api_endpoint
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(endpoint);
+    }
+
+    #[cfg(test)]
+    fn test_request_url(&self, url: &str) -> String {
+        let endpoint = self
+            .test_api_endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(endpoint) = endpoint else {
+            return url.to_string();
+        };
+
+        let mut request_url = reqwest::Url::parse(url).expect("valid Gmail API URL");
+        let endpoint_url = reqwest::Url::parse(&endpoint).expect("valid test API endpoint");
+        request_url
+            .set_scheme(endpoint_url.scheme())
+            .expect("test API endpoint scheme is valid");
+        request_url
+            .set_host(endpoint_url.host_str())
+            .expect("test API endpoint host is valid");
+        request_url
+            .set_port(endpoint_url.port())
+            .expect("test API endpoint port is valid");
+        request_url.to_string()
+    }
+
     pub(crate) async fn get(&self, url: &str) -> Result<reqwest::Response> {
+        #[cfg(test)]
+        let url = self.test_request_url(url);
+
         self.client
             .get(url)
             .bearer_auth(self.token())
@@ -240,6 +315,27 @@ impl GmailProvider {
         resp.json()
             .await
             .map_err(|e| PebbleError::Network(format!("Failed to parse message {gmail_id}: {e}")))
+    }
+
+    pub async fn fetch_message_metadata(
+        &self,
+        gmail_id: &str,
+    ) -> Result<Option<GmailMessageMetadata>> {
+        let resp = self.get(&gmail_message_metadata_url(gmail_id)).await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(PebbleError::Network(format!(
+                "Failed to fetch Gmail message metadata (status {status}): {text}"
+            )));
+        }
+        let metadata = resp.json().await.map_err(|error| {
+            PebbleError::Network(format!("Failed to parse Gmail message metadata: {error}"))
+        })?;
+        Ok(Some(metadata))
     }
 
     async fn fetch_attachment_bytes(&self, gmail_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
@@ -334,13 +430,10 @@ impl GmailProvider {
         label_id: &str,
         max_results: u32,
         page_token: Option<&str>,
+        sync_since: Option<i64>,
     ) -> Result<(Vec<GmailMessageRef>, Option<String>)> {
-        let mut url =
-            format!("{GMAIL_API_BASE}/messages?labelIds={label_id}&maxResults={max_results}");
-        if let Some(token) = page_token {
-            url.push_str(&format!("&pageToken={token}"));
-        }
-        let resp = self.get(&url).await?;
+        let url = gmail_list_messages_url(label_id, max_results, page_token, sync_since)?;
+        let resp = self.get(url.as_str()).await?;
         if !resp.status().is_success() {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
@@ -504,6 +597,14 @@ impl GmailProvider {
 mod proxy_tests {
     use super::*;
     use pebble_core::HttpProxyConfig;
+
+    #[test]
+    fn cached_message_recovery_requests_minimal_metadata_only() {
+        assert_eq!(
+            gmail_message_metadata_url("cached-message"),
+            "https://www.googleapis.com/gmail/v1/users/me/messages/cached-message?format=minimal"
+        );
+    }
 
     #[tokio::test]
     async fn gmail_provider_new_ignores_all_proxy() {
@@ -758,9 +859,11 @@ impl LabelProvider for GmailProvider {
     }
 }
 
-#[async_trait]
-impl DraftProvider for GmailProvider {
-    async fn save_draft(&self, draft: &DraftMessage) -> Result<String> {
+impl GmailProvider {
+    pub async fn save_draft_with_message_id(
+        &self,
+        draft: &DraftMessage,
+    ) -> Result<(String, Option<String>)> {
         let raw = build_draft_raw(draft)?;
         let encoded = base64url_encode(&raw);
         let body = serde_json::json!({ "message": { "raw": encoded } });
@@ -771,10 +874,17 @@ impl DraftProvider for GmailProvider {
             .json()
             .await
             .map_err(|e| PebbleError::Network(format!("Failed to parse draft response: {e}")))?;
-        Ok(gmail_draft.id)
+        Ok((
+            gmail_draft.id,
+            gmail_draft.message.map(|message| message.id),
+        ))
     }
 
-    async fn update_draft(&self, draft_id: &str, draft: &DraftMessage) -> Result<()> {
+    pub async fn update_draft_with_message_id(
+        &self,
+        draft_id: &str,
+        draft: &DraftMessage,
+    ) -> Result<Option<String>> {
         let raw = build_draft_raw(draft)?;
         let encoded = base64url_encode(&raw);
         let body = serde_json::json!({ "message": { "raw": encoded } });
@@ -793,7 +903,25 @@ impl DraftProvider for GmailProvider {
                 "Failed to update draft (status {status})"
             )));
         }
-        Ok(())
+        let gmail_draft: GmailDraft = resp.json().await.map_err(|e| {
+            PebbleError::Network(format!("Failed to parse updated draft response: {e}"))
+        })?;
+        Ok(gmail_draft.message.map(|message| message.id))
+    }
+}
+
+#[async_trait]
+impl DraftProvider for GmailProvider {
+    async fn save_draft(&self, draft: &DraftMessage) -> Result<String> {
+        self.save_draft_with_message_id(draft)
+            .await
+            .map(|(id, _)| id)
+    }
+
+    async fn update_draft(&self, draft_id: &str, draft: &DraftMessage) -> Result<()> {
+        self.update_draft_with_message_id(draft_id, draft)
+            .await
+            .map(|_| ())
     }
 
     async fn delete_draft(&self, draft_id: &str) -> Result<()> {
@@ -1419,6 +1547,34 @@ fn base64url_encode(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn draft_save_responses_keep_distinct_draft_and_message_ids() {
+        for message_id in ["message-created", "message-after-update"] {
+            let draft: GmailDraft = serde_json::from_value(serde_json::json!({
+                "id": "draft-stable", "message": { "id": message_id, "threadId": "thread" }
+            }))
+            .unwrap();
+            assert_eq!(draft.id, "draft-stable");
+            assert_eq!(draft.message.unwrap().id, message_id);
+        }
+    }
+
+    #[test]
+    fn gmail_sync_range_query_is_encoded_on_every_page() {
+        let url = gmail_list_messages_url("INBOX", 100, Some("next token+/"), Some(1_704_067_200))
+            .unwrap();
+        let query = url
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(query.get("labelIds").map(String::as_str), Some("INBOX"));
+        assert_eq!(
+            query.get("pageToken").map(String::as_str),
+            Some("next token+/")
+        );
+        assert_eq!(query.get("q").map(String::as_str), Some("after:1704067200"));
+    }
 
     #[test]
     fn test_parse_email_header_with_name() {

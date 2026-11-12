@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use std::future::Future;
+use std::sync::Arc;
 use std::sync::RwLock;
 
 use async_trait::async_trait;
@@ -82,6 +84,89 @@ pub struct OutlookDeltaPage {
     pub deleted_remote_ids: Vec<String>,
     pub next_link: Option<String>,
     pub delta_link: Option<String>,
+}
+
+async fn filter_outlook_delta_scope<F, Fut>(
+    mut list: GraphDeltaList,
+    sync_since: Option<i64>,
+    cached_remote_ids: &HashSet<String>,
+    mut fetch_metadata: F,
+) -> Result<GraphDeltaList>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Option<serde_json::Value>>>,
+{
+    let Some(since) = sync_since else {
+        return Ok(list);
+    };
+    let mut filtered = Vec::with_capacity(list.value.len());
+    for mut value in list.value {
+        if value
+            .get("@removed")
+            .is_some_and(|removed| !removed.is_null())
+        {
+            filtered.push(value);
+            continue;
+        }
+        let Some(remote_id) = value.get("id").and_then(serde_json::Value::as_str) else {
+            filtered.push(value);
+            continue;
+        };
+        if cached_remote_ids.contains(remote_id) {
+            filtered.push(value);
+            continue;
+        }
+        let received = value
+            .get("receivedDateTime")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_graph_datetime);
+        let received = if let Some(received) = received {
+            Some(received)
+        } else {
+            let Some(metadata) = fetch_metadata(remote_id.to_string()).await? else {
+                continue;
+            };
+            if metadata.get("id").and_then(serde_json::Value::as_str) != Some(remote_id) {
+                return Err(PebbleError::Network(format!(
+                    "Mismatched Graph date metadata for {remote_id}"
+                )));
+            }
+            let Some(date) = metadata
+                .get("receivedDateTime")
+                .and_then(serde_json::Value::as_str)
+                .and_then(parse_graph_datetime)
+            else {
+                continue;
+            };
+            value["receivedDateTime"] = metadata["receivedDateTime"].clone();
+            Some(date)
+        };
+        if received.is_some_and(|received| received >= since) {
+            filtered.push(value);
+        }
+    }
+    list.value = filtered;
+    Ok(list)
+}
+
+fn outlook_delta_bootstrap_url(folder_id: &str, sync_since: Option<i64>) -> Result<String> {
+    let mut url = reqwest::Url::parse(&format!(
+        "{GRAPH_API_BASE}/mailFolders/{folder_id}/messages/delta"
+    ))
+    .map_err(|error| PebbleError::Network(format!("Build Outlook delta URL: {error}")))?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("$top", "50");
+        query.append_pair("$select", GRAPH_MESSAGE_SELECT);
+        if let Some(since) = sync_since {
+            let (year, month, day) = pebble_core::utc_date_from_unix_seconds(since);
+            query.append_pair(
+                "$filter",
+                &format!("receivedDateTime ge {year:04}-{month:02}-{day:02}T00:00:00Z"),
+            );
+        }
+    }
+    Ok(url.to_string())
 }
 
 pub(crate) async fn resolve_outlook_delta_page<F, Fut>(
@@ -191,6 +276,18 @@ fn graph_message_fetch_url(remote_id: &str) -> Result<String> {
         .push(remote_id);
     url.query_pairs_mut()
         .append_pair("$select", GRAPH_MESSAGE_SELECT);
+    Ok(url.to_string())
+}
+
+fn graph_message_date_fetch_url(remote_id: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse(&format!("{GRAPH_API_BASE}/messages/"))
+        .map_err(|error| PebbleError::Network(format!("Invalid Graph message URL: {error}")))?;
+    url.path_segments_mut()
+        .map_err(|_| PebbleError::Network("Invalid Graph message URL base".to_string()))?
+        .pop_if_empty()
+        .push(remote_id);
+    url.query_pairs_mut()
+        .append_pair("$select", "id,receivedDateTime");
     Ok(url.to_string())
 }
 
@@ -372,6 +469,10 @@ struct GraphAttachmentList {
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to an already must-use boxed future"
+)]
 trait GraphAttachmentPageOperations {
     async fn fetch_attachment_page(&mut self, url: &str) -> Result<GraphAttachmentList>;
 }
@@ -462,12 +563,20 @@ async fn collect_graph_attachment_pages<O: GraphAttachmentPageOperations>(
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to an already must-use boxed future"
+)]
 trait DraftAttachmentOperations {
     async fn upload(&mut self, attachment: &GraphFileAttachment) -> Result<String>;
     async fn delete(&mut self, attachment_id: &str) -> Result<()>;
 }
 
 #[async_trait]
+#[allow(
+    clippy::double_must_use,
+    reason = "async_trait adds must_use to an already must-use boxed future"
+)]
 trait CreatedDraftCleanupOperations {
     async fn delete_created_draft(&mut self, draft_id: &str) -> Result<()>;
 }
@@ -710,13 +819,36 @@ impl OutlookProvider {
         folder_id: &str,
         cursor: Option<&str>,
     ) -> Result<OutlookDeltaPage> {
+        self.fetch_delta_page_since(folder_id, cursor, None).await
+    }
+
+    pub async fn fetch_delta_page_since(
+        &self,
+        folder_id: &str,
+        cursor: Option<&str>,
+        sync_since: Option<i64>,
+    ) -> Result<OutlookDeltaPage> {
+        self.fetch_delta_page_since_with_cached_ids(
+            folder_id,
+            cursor,
+            sync_since,
+            Arc::new(HashSet::new()),
+        )
+        .await
+    }
+
+    pub async fn fetch_delta_page_since_with_cached_ids(
+        &self,
+        folder_id: &str,
+        cursor: Option<&str>,
+        sync_since: Option<i64>,
+        cached_remote_ids: Arc<HashSet<String>>,
+    ) -> Result<OutlookDeltaPage> {
         let url = match cursor {
             Some(cursor) if !cursor.is_empty() => {
                 validate_graph_continuation_url(cursor)?.to_string()
             }
-            _ => format!(
-                "{GRAPH_API_BASE}/mailFolders/{folder_id}/messages/delta?$top=50&$select={GRAPH_MESSAGE_SELECT}"
-            ),
+            _ => outlook_delta_bootstrap_url(folder_id, sync_since)?,
         };
 
         let resp = self.get(&url).await?;
@@ -730,6 +862,13 @@ impl OutlookProvider {
             .json()
             .await
             .map_err(|e| PebbleError::Network(format!("Failed to parse delta response: {e}")))?;
+        let list = filter_outlook_delta_scope(
+            list,
+            sync_since,
+            &cached_remote_ids,
+            |remote_id| async move { self.fetch_graph_message_date_metadata(&remote_id).await },
+        )
+        .await?;
         for continuation in [list.next_link.as_deref(), list.delta_link.as_deref()]
             .into_iter()
             .flatten()
@@ -741,6 +880,27 @@ impl OutlookProvider {
             self.fetch_graph_message(&remote_id).await
         })
         .await
+    }
+
+    async fn fetch_graph_message_date_metadata(
+        &self,
+        remote_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let resp = self.get(&graph_message_date_fetch_url(remote_id)?).await?;
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(PebbleError::Network(format!(
+                "Graph message date metadata fetch failed ({status}): {text}"
+            )));
+        }
+        let value = resp.json().await.map_err(|error| {
+            PebbleError::Network(format!("Failed to parse Graph date metadata: {error}"))
+        })?;
+        Ok(Some(value))
     }
 
     async fn fetch_graph_message(&self, remote_id: &str) -> Result<Option<serde_json::Value>> {
@@ -1723,6 +1883,143 @@ mod tests {
             "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=next"
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn outlook_delta_bootstrap_url_applies_utc_range_only_when_bounded() {
+        let bounded = reqwest::Url::parse(
+            &outlook_delta_bootstrap_url("inbox", Some(1_704_067_200)).unwrap(),
+        )
+        .unwrap();
+        let query = bounded
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            query.get("$filter").map(String::as_str),
+            Some("receivedDateTime ge 2024-01-01T00:00:00Z")
+        );
+        let unbounded =
+            reqwest::Url::parse(&outlook_delta_bootstrap_url("inbox", None).unwrap()).unwrap();
+        assert!(!unbounded.query_pairs().any(|(key, _)| key == "$filter"));
+    }
+
+    #[tokio::test]
+    async fn out_of_range_thin_deltas_skip_body_fetch_and_keep_tombstones() {
+        let list = delta_list(vec![
+            serde_json::json!({
+                "id": "old-message",
+                "receivedDateTime": "2023-12-31T23:59:59Z",
+                "isRead": true
+            }),
+            serde_json::json!({
+                "id": "deleted-message",
+                "@removed": {"reason": "deleted"}
+            }),
+        ]);
+        let mut fetch_count = 0;
+        let filtered =
+            filter_outlook_delta_scope(list, Some(1_704_067_200), &HashSet::new(), |_| {
+                std::future::ready(Ok(None))
+            })
+            .await
+            .unwrap();
+        let page = resolve_outlook_delta_page(filtered, "account-1", |_| {
+            fetch_count += 1;
+            std::future::ready(Ok(None))
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(fetch_count, 0);
+        assert!(page.messages.is_empty());
+        assert_eq!(page.deleted_remote_ids, ["deleted-message"]);
+    }
+
+    #[tokio::test]
+    async fn outlook_scope_filter_keeps_fractional_boundary_timestamp() {
+        let filtered = filter_outlook_delta_scope(
+            delta_list(vec![serde_json::json!({
+                "id": "boundary",
+                "receivedDateTime": "2024-01-01T00:00:00.000Z",
+                "isRead": true
+            })]),
+            Some(1_704_067_200),
+            &HashSet::new(),
+            |_| std::future::ready(Ok(None)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(filtered.value.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn outlook_scope_filter_keeps_cached_old_thin_updates() {
+        let cached = HashSet::from(["cached-old".to_string()]);
+        let filtered = filter_outlook_delta_scope(
+            delta_list(vec![serde_json::json!({
+                "id": "cached-old",
+                "receivedDateTime": "2023-12-31T23:59:59Z",
+                "isRead": true
+            })]),
+            Some(1_704_067_200),
+            &cached,
+            |_| std::future::ready(Ok(None)),
+        )
+        .await
+        .unwrap();
+        let mut full_fetches = 0;
+        let page = resolve_outlook_delta_page(filtered, "account-1", |id| {
+            full_fetches += 1;
+            std::future::ready(Ok(Some(complete_delta_message(&id))))
+        })
+        .await
+        .unwrap();
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(page.messages[0].remote_id, "cached-old");
+        assert_eq!(full_fetches, 1);
+    }
+
+    #[tokio::test]
+    async fn outlook_old_unknown_missing_date_uses_metadata_only_then_skips_body() {
+        let metadata_url =
+            reqwest::Url::parse(&graph_message_date_fetch_url("unknown-old").unwrap()).unwrap();
+        let metadata_query = metadata_url
+            .query_pairs()
+            .into_owned()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            metadata_query.get("$select").map(String::as_str),
+            Some("id,receivedDateTime")
+        );
+
+        let mut metadata_fetches = 0;
+        let filtered = filter_outlook_delta_scope(
+            delta_list(vec![
+                serde_json::json!({"id": "unknown-old", "isRead": true}),
+            ]),
+            Some(1_704_067_200),
+            &HashSet::new(),
+            |_| {
+                metadata_fetches += 1;
+                std::future::ready(Ok(Some(serde_json::json!({
+                    "id": "unknown-old",
+                    "receivedDateTime": "2023-12-31T23:59:59Z"
+                }))))
+            },
+        )
+        .await
+        .unwrap();
+        let mut full_fetches = 0;
+        let page = resolve_outlook_delta_page(filtered, "account-1", |_| {
+            full_fetches += 1;
+            std::future::ready(Ok(Some(complete_delta_message("unknown-old"))))
+        })
+        .await
+        .unwrap();
+        assert_eq!(metadata_fetches, 1);
+        assert_eq!(full_fetches, 0);
+        assert!(page.messages.is_empty());
     }
 
     #[tokio::test]

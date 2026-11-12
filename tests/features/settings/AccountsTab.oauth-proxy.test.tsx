@@ -41,6 +41,8 @@ vi.mock("../../../src/hooks/queries", () => ({
 }));
 
 vi.mock("../../../src/lib/api", () => ({
+  getAccountSyncRange: vi.fn(() => Promise.resolve(null)),
+  updateAccountSyncRange: vi.fn(() => Promise.resolve()),
   deleteAccount: vi.fn(),
   getOAuthAccountProxy: vi.fn(() => Promise.resolve(null)),
   getOAuthAccountProxySetting: vi.fn(),
@@ -65,6 +67,7 @@ vi.mock("../../../src/stores/mail.store", () => ({
 }));
 
 vi.mock("../../../src/stores/ui.store", () => ({
+  realtimePreferenceToPollInterval: () => 3,
   useUIStore: (selector: (state: { realtimeStatusByAccount: Record<string, unknown> }) => unknown) =>
     selector({ realtimeStatusByAccount: {} }),
 }));
@@ -78,6 +81,17 @@ vi.mock("../../../src/stores/toast.store", () => ({
 }));
 
 describe("AccountsTab OAuth proxy", () => {
+  it("rejects invalid proxy ports before changing OAuth account metadata", async () => {
+    render(<AccountsTab />);
+    fireEvent.click(screen.getByRole("button", { name: "Edit account" }));
+    const port = await screen.findByLabelText("Port");
+    await waitFor(() => expect((port as HTMLInputElement).value).toBe("7890"));
+    fireEvent.change(port, { target: { value: "70000" } });
+    fireEvent.click(screen.getByRole("button", { name: "common.save" }));
+    await screen.findByText("Port must be an integer between 1 and 65535.");
+    expect(updateAccount).not.toHaveBeenCalled();
+    expect(updateOAuthAccountProxySetting).not.toHaveBeenCalled();
+  });
   it("edits a local label independently and keeps the OAuth address read-only", async () => {
     render(<AccountsTab />);
     fireEvent.click(screen.getByRole("button", { name: "Edit account" }));

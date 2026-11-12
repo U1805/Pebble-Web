@@ -1,4 +1,17 @@
 {
+  "syncRange": {
+    "label": "同步时间范围",
+    "all": "全部邮件",
+    "month": "最近 1 个月（30 天）",
+    "quarter": "最近 3 个月（90 天）",
+    "year": "最近 1 年（365 天）",
+    "custom": "自定义天数",
+    "days": "天数",
+    "invalid": "请输入 1 至 36500 之间的整数。",
+    "help": "限制从服务器下载的历史邮件，以 UTC 零点为起点。新邮件仍会持续同步，已有本地邮件不会因缩小范围而删除。需要更早邮件时，选择更大范围或“全部邮件”并保存。",
+    "pop3": "POP3 不支持服务端日期过滤，将同步全部邮件。",
+    "loadError": "无法加载同步范围，请关闭并重新打开此窗口重试。"
+  },
   "common": {
     "loading": "加载中...",
     "noMessages": "暂无邮件",
@@ -33,6 +46,7 @@
     "quit": "退出 Pebble"
   },
   "sidebar": {
+    "outbox": "发件箱",
     "inbox": "收件箱",
     "sent": "已发送",
     "drafts": "草稿箱",
@@ -50,6 +64,8 @@
     "search": "搜索",
     "mailFolders": "邮件文件夹",
     "tools": "工具",
+    "overview": "总览",
+    "noFolders": "暂无文件夹",
     "allAccounts": "全部邮箱"
   },
   "inbox": {
@@ -95,8 +111,12 @@
     "saveAsTemplate": "保存为模板",
     "noTemplates": "暂无模板",
     "templateName": "模板名称",
-    "leaveTitle": "丢弃草稿？",
-    "leaveMessage": "您有未保存的更改，确定要离开吗？",
+    "saveAndClose": "保存并关闭",
+    "discardFailed": "未能删除已保存的草稿。草稿仍保持打开，请重试。",
+    "resumeDraft": "继续编辑草稿",
+    "inlineDraftUnsupported": "此草稿含有编辑器无法完整保留的内嵌图片，暂不支持继续编辑；原始草稿未作更改。",
+    "leaveTitle": "离开草稿？",
+    "leaveMessage": "保存草稿以便稍后继续编辑，或丢弃草稿。",
     "leaveCancel": "继续编辑",
     "leaveConfirm": "丢弃",
     "toolbar": {
@@ -154,6 +174,11 @@
     "themeDarkDesc": "保护你的眼睛",
     "themeSystem": "跟随系统",
     "themeSystemDesc": "自动匹配系统设置",
+    "sidebarStyle": "侧边栏样式",
+    "sidebarStyleGrouped": "按账户分组",
+    "sidebarStyleGroupedDesc": "每个邮箱独立一组，包含全部系统和自定义文件夹，可折叠",
+    "sidebarStyleClassic": "经典模式",
+    "sidebarStyleClassicDesc": "下拉切换邮箱，所有邮箱共用一个文件夹列表",
     "backgroundImage": "\u80cc\u666f\u56fe",
     "backgroundImageDesc": "\u56fe\u7247\u4f1a\u4fdd\u5b58\u5728 Pebble \u7684\u5e94\u7528\u6570\u636e\u76ee\u5f55\u3002",
     "noBackgroundImage": "\u672a\u8bbe\u7f6e\u80cc\u666f\u56fe",
@@ -287,6 +312,8 @@
     "autoBackupFillFields": "请先填写上方的 WebDAV 连接信息以启用自动备份。"
   },
   "pendingOps": {
+    "retrySend": "重试发送",
+    "retrySendWarning": "请先检查已发送邮件。上一次投递可能已经成功，重试可能重复发送。确定重试这封邮件吗？",
     "title": "远端写回",
     "description": "已排队的邮件变更会在后台重试，直到服务商接受为止。",
     "accountFilter": "账户",
@@ -362,7 +389,8 @@
     "syncNow": "立即同步",
     "stopSync": "停止同步",
     "keepRunningInBackground": "关闭时保持后台运行",
-    "exitOnClose": "关闭时退出应用"
+    "keepRunningBackgroundEnabled": "关闭时保持后台运行：已开启",
+    "keepRunningBackgroundDisabled": "关闭时保持后台运行：已关闭"
   },
   "attachments": {
     "title": "附件",
@@ -438,6 +466,7 @@
     "unarchiveSuccess": "邮件已移至收件箱",
     "unarchiveFailed": "取消归档失败",
     "deleteConfirm": "将此邮件移至废纸篓？",
+    "deleteLocalDraftConfirm": "永久删除此本地草稿？此操作无法撤销。",
     "deleteSuccess": "邮件已删除",
     "deleteFailed": "删除失败",
     "restoreSuccess": "邮件已恢复到收件箱",
@@ -506,6 +535,7 @@
     "securityPlain": "无",
     "proxyHost": "SOCKS5 代理",
     "proxyPort": "端口",
+    "proxyPortInvalid": "端口必须是 1 至 65535 之间的整数。",
     "signInGoogle": "使用 Google 账号登录",
     "signInOutlook": "使用 Outlook 账号登录",
     "orManual": "或手动添加账户",
@@ -783,6 +813,7 @@
     "failed": "批量操作失败",
     "deleteTitle": "删除 {{count}} 封邮件？",
     "deleteConfirm": "将 {{count}} 封邮件移至废纸篓。可以从废纸篓恢复。",
+    "deleteWithLocalDraftsConfirm": "所选的仅本地草稿将被永久删除，无法恢复。其他邮件将移至废纸篓。",
     "deleteButton": "删除",
     "selectMessage": "选择邮件",
     "star": "加星标",
@@ -792,5 +823,9 @@
     "body": "邮件正文",
     "to": "收件人：",
     "cc": "抄送："
+  },
+  "participants": {
+    "more": "还有 {{count}} 人",
+    "showLess": "收起"
   }
 }

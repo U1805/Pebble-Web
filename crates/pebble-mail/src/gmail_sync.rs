@@ -14,7 +14,7 @@ use tracing::{debug, error, info, warn};
 
 use crate::backoff::SyncBackoff;
 use crate::provider::gmail::{
-    visible_label_ids, GmailFetchedMessage, GmailMessageRef, GmailProvider,
+    visible_label_ids, GmailFetchedMessage, GmailMessageMetadata, GmailMessageRef, GmailProvider,
 };
 use crate::realtime_policy::{RealtimePollPolicy, RealtimeRuntimeState, SyncTrigger};
 use crate::sync::{
@@ -102,8 +102,91 @@ fn should_notify_gmail_startup_fetch(stored_cursor: Option<&str>) -> bool {
     stored_cursor.is_some_and(|cursor| !cursor.trim().is_empty())
 }
 
-fn should_use_gmail_history_sync_on_startup(stored_cursor: Option<&str>) -> bool {
-    stored_cursor.is_some_and(|cursor| !cursor.trim().is_empty())
+fn gmail_sync_scope_matches(
+    has_saved_scope: bool,
+    saved_sync_since: Option<i64>,
+    sync_since: Option<i64>,
+) -> bool {
+    if has_saved_scope {
+        saved_sync_since == sync_since
+    } else {
+        sync_since.is_none()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GmailSyncDispatch {
+    Bootstrap,
+    History(String),
+}
+
+fn gmail_sync_dispatch(sync_state: &pebble_store::accounts::SyncState) -> GmailSyncDispatch {
+    let scope_matches = gmail_sync_scope_matches(
+        sync_state.has_gmail_sync_scope,
+        sync_state.gmail_sync_since,
+        sync_state.sync_since,
+    );
+    match (scope_matches, sync_state.last_sync_cursor.as_deref()) {
+        (true, Some(cursor)) if !cursor.trim().is_empty() => {
+            GmailSyncDispatch::History(cursor.to_string())
+        }
+        _ => GmailSyncDispatch::Bootstrap,
+    }
+}
+
+fn saved_gmail_history_cursor(sync_state: &pebble_store::accounts::SyncState) -> Option<String> {
+    sync_state
+        .last_sync_cursor
+        .clone()
+        .filter(|cursor| !cursor.trim().is_empty())
+}
+
+fn apply_gmail_history_mutations(
+    store: &Store,
+    account_id: &str,
+    folders_by_remote: &HashMap<String, String>,
+    entries: &[GmailHistoryEntry],
+) -> Result<Vec<String>> {
+    let mut refreshed = HashSet::new();
+    for change in gmail_history_flag_changes(entries) {
+        if let Some(local_id) = store.find_message_id_by_remote(account_id, &change.remote_id)? {
+            store.update_message_flags(&local_id, change.is_read, change.is_starred)?;
+            refreshed.insert(local_id);
+        }
+    }
+
+    for entry in entries {
+        for deleted in entry.messages_deleted.iter().flatten() {
+            if let Some(local_id) =
+                store.find_message_id_by_remote(account_id, &deleted.message.id)?
+            {
+                store.soft_delete_message(&local_id)?;
+                refreshed.insert(local_id);
+            }
+        }
+    }
+
+    for mutation in gmail_history_label_mutations(entries) {
+        if visible_label_ids(std::slice::from_ref(&mutation.label_id)).is_empty() {
+            continue;
+        }
+        let Some(local_id) = store.find_message_id_by_remote(account_id, &mutation.remote_id)?
+        else {
+            continue;
+        };
+        if let Some(folder_id) = folders_by_remote.get(&mutation.label_id) {
+            match mutation.action {
+                GmailHistoryLabelAction::Add => {
+                    store.add_message_to_folder(&local_id, folder_id)?;
+                }
+                GmailHistoryLabelAction::Remove => {
+                    store.remove_message_from_folder(&local_id, folder_id)?;
+                }
+            }
+        }
+        refreshed.insert(local_id);
+    }
+    Ok(refreshed.into_iter().collect())
 }
 
 async fn collect_paginated_gmail_refs<F, Fut>(
@@ -273,6 +356,48 @@ fn gmail_history_flag_changes(entries: &[GmailHistoryEntry]) -> Vec<GmailHistory
 enum GmailHistoryPageFetch {
     Page(GmailHistoryPage),
     CursorExpired,
+}
+
+enum GmailHistoryReplayOutcome {
+    Applied(Option<String>),
+    CursorExpired,
+}
+
+async fn replay_gmail_history_and_checkpoint<F, Fut>(
+    replay: F,
+    checkpoint: impl FnOnce(&str) -> Result<()>,
+) -> Result<GmailHistoryReplayOutcome>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<GmailHistoryReplayOutcome>>,
+{
+    let outcome = replay().await?;
+    if let GmailHistoryReplayOutcome::Applied(Some(history_id)) = &outcome {
+        checkpoint(history_id)?;
+    }
+    Ok(outcome)
+}
+
+async fn fetch_cached_gmail_metadata<F, Fut>(
+    remote_ids: Vec<String>,
+    fetch: F,
+) -> Result<Vec<(String, Option<GmailMessageMetadata>)>>
+where
+    F: Fn(String) -> Fut + Clone + Send + 'static,
+    Fut: Future<Output = Result<Option<GmailMessageMetadata>>> + Send,
+{
+    use futures::stream::{self, StreamExt};
+    let fetched = stream::iter(remote_ids.into_iter().map(|remote_id| {
+        let fetch = fetch.clone();
+        async move {
+            let metadata = fetch(remote_id.clone()).await?;
+            Ok((remote_id, metadata))
+        }
+    }))
+    .buffer_unordered(10)
+    .collect::<Vec<Result<_>>>()
+    .await;
+    fetched.into_iter().collect()
 }
 
 struct GmailHistoryBatch {
@@ -552,7 +677,7 @@ impl GmailSyncWorker {
         let folders = self.provider.list_folders().await?;
         for mut folder in folders {
             folder.account_id = self.base.account_id.clone();
-            let _ = self.base.store.insert_folder(&folder);
+            self.base.store.insert_folder(&folder)?;
         }
 
         // Clean up any previously-synced hidden Gmail labels from the local store
@@ -568,10 +693,9 @@ impl GmailSyncWorker {
             "CATEGORY_SOCIAL",
         ];
         for label_id in &hidden {
-            let _ = self
-                .base
+            self.base
                 .store
-                .delete_folder_by_remote_id(&self.base.account_id, label_id);
+                .delete_folder_by_remote_id(&self.base.account_id, label_id)?;
         }
 
         // Ensure an Archive folder exists locally
@@ -592,7 +716,7 @@ impl GmailSyncWorker {
                 is_system: true,
                 sort_order: 3,
             };
-            let _ = self.base.store.insert_folder(&archive);
+            self.base.store.insert_folder(&archive)?;
         }
 
         Ok(())
@@ -608,16 +732,26 @@ impl GmailSyncWorker {
         self.refresh_folders().await?;
 
         // Get the stored sync cursor (historyId) if any
-        let stored_cursor = self
+        let sync_state = self
             .base
             .store
-            .get_sync_cursor(&self.base.account_id)
-            .ok()
-            .flatten();
+            .get_sync_state(&self.base.account_id)?
+            .unwrap_or_default();
+        let sync_since = sync_state.sync_since;
+        let stored_cursor = saved_gmail_history_cursor(&sync_state);
         let notify_new = should_notify_gmail_startup_fetch(stored_cursor.as_deref());
 
-        // Get the user profile for the latest historyId
+        // Capture the history checkpoint before replay or bootstrap so changes
+        // arriving during either operation are replayed on the next poll.
         let (_email, profile_history_id) = self.provider.get_profile().await?;
+        if let Some(cursor) = stored_cursor.as_deref() {
+            match self.replay_gmail_history(cursor).await? {
+                GmailHistoryReplayOutcome::Applied(_) => {}
+                GmailHistoryReplayOutcome::CursorExpired => {
+                    self.reconcile_cached_gmail_metadata().await?;
+                }
+            }
+        }
 
         // Sync every visible remote label, prioritizing system folders first.
         let all_folders = self.base.store.list_folders(&self.base.account_id)?;
@@ -627,11 +761,7 @@ impl GmailSyncWorker {
             .map(|f| (f.remote_id, f.id))
             .collect();
         let limit = if stored_cursor.is_some() { 50 } else { 200 };
-        let mut thread_mappings = self
-            .base
-            .store
-            .get_thread_mappings(&self.base.account_id)
-            .unwrap_or_default();
+        let mut thread_mappings = self.base.store.get_thread_mappings(&self.base.account_id)?;
         let mut failure_count = 0usize;
 
         for label_id in &labels_to_sync {
@@ -642,6 +772,7 @@ impl GmailSyncWorker {
                     &folders_by_remote,
                     &mut thread_mappings,
                     notify_new,
+                    sync_since,
                 )
                 .await
             {
@@ -657,21 +788,103 @@ impl GmailSyncWorker {
 
         // Store the historyId as sync cursor for future delta syncs
         if !profile_history_id.is_empty() && can_advance_gmail_cursor(failure_count) {
-            let _ = self
-                .base
+            self.base
                 .store
-                .set_sync_cursor(&self.base.account_id, &profile_history_id);
+                .update_sync_state(&self.base.account_id, |state| {
+                    state.last_sync_cursor = Some(profile_history_id.clone());
+                    state.gmail_sync_since = sync_since;
+                    state.has_gmail_sync_scope = true;
+                })?;
         } else if failure_count > 0 {
             warn!(
                 "Gmail initial sync had {} failures; keeping previous history cursor",
                 failure_count
             );
+            return Err(PebbleError::Network(format!(
+                "Gmail initial sync had {failure_count} failed label syncs"
+            )));
         }
 
         info!(
             "Gmail initial sync completed for account {}",
             self.base.account_id
         );
+        Ok(())
+    }
+
+    async fn reconcile_cached_gmail_metadata(&self) -> Result<()> {
+        let folders = self.base.store.list_folders(&self.base.account_id)?;
+        let visible_folders = folders
+            .iter()
+            .filter(|folder| {
+                !folder.remote_id.starts_with("__local_")
+                    && !visible_label_ids(std::slice::from_ref(&folder.remote_id)).is_empty()
+            })
+            .map(|folder| (folder.remote_id.clone(), folder.id.clone()))
+            .collect::<HashMap<_, _>>();
+        let folders_by_id = folders
+            .iter()
+            .map(|folder| (folder.id.clone(), folder.clone()))
+            .collect::<HashMap<_, _>>();
+
+        let remote_ids = self
+            .base
+            .store
+            .list_cached_remote_ids_by_account(&self.base.account_id)?;
+        let provider = Arc::clone(&self.provider);
+        let fetched = fetch_cached_gmail_metadata(remote_ids, move |remote_id| {
+            let provider = Arc::clone(&provider);
+            async move { provider.fetch_message_metadata(&remote_id).await }
+        })
+        .await?;
+
+        for (remote_id, metadata) in fetched {
+            let Some(local_id) = self
+                .base
+                .store
+                .find_message_id_by_remote(&self.base.account_id, &remote_id)?
+            else {
+                continue;
+            };
+            let Some(metadata) = metadata else {
+                self.base.store.soft_delete_message(&local_id)?;
+                self.emit_message_refresh(&local_id);
+                continue;
+            };
+            if metadata.id != remote_id {
+                return Err(PebbleError::Network(format!(
+                    "Mismatched Gmail metadata for {remote_id}"
+                )));
+            }
+
+            self.base.store.update_message_flags(
+                &local_id,
+                Some(!metadata.label_ids.iter().any(|label| label == "UNREAD")),
+                Some(metadata.label_ids.iter().any(|label| label == "STARRED")),
+            )?;
+            let desired_labels: HashSet<_> =
+                visible_label_ids(&metadata.label_ids).into_iter().collect();
+            let existing_folder_ids = self.base.store.get_message_folder_ids(&local_id)?;
+            for folder_id in existing_folder_ids {
+                if folders_by_id.get(&folder_id).is_some_and(|folder| {
+                    !folder.remote_id.starts_with("__local_")
+                        && !visible_label_ids(std::slice::from_ref(&folder.remote_id)).is_empty()
+                        && !desired_labels.contains(&folder.remote_id)
+                }) {
+                    self.base
+                        .store
+                        .remove_message_from_folder(&local_id, &folder_id)?;
+                }
+            }
+            for label_id in &desired_labels {
+                if let Some(folder_id) = visible_folders.get(label_id) {
+                    self.base
+                        .store
+                        .add_message_to_folder(&local_id, folder_id)?;
+                }
+            }
+            self.emit_message_refresh(&local_id);
+        }
         Ok(())
     }
 
@@ -683,6 +896,7 @@ impl GmailSyncWorker {
         folders_by_remote: &HashMap<String, String>,
         thread_mappings: &mut HashMap<String, String>,
         notify_new: bool,
+        sync_since: Option<i64>,
     ) -> Result<GmailLabelSyncOutcome> {
         let folder_id = match folders_by_remote.get(label_id) {
             Some(id) => id.clone(),
@@ -699,7 +913,7 @@ impl GmailSyncWorker {
                 let provider = Arc::clone(&self.provider);
                 async move {
                     provider
-                        .list_message_ids(&label_id, limit, page_token.as_deref())
+                        .list_message_ids(&label_id, limit, page_token.as_deref(), sync_since)
                         .await
                 }
             })
@@ -712,8 +926,7 @@ impl GmailSyncWorker {
         let existing = self
             .base
             .store
-            .get_existing_message_map_by_remote_ids(&self.base.account_id, &remote_ids)
-            .unwrap_or_default();
+            .get_existing_message_map_by_remote_ids(&self.base.account_id, &remote_ids)?;
         let incomplete = self
             .base
             .store
@@ -721,8 +934,7 @@ impl GmailSyncWorker {
                 &self.base.account_id,
                 None,
                 &remote_ids,
-            )
-            .unwrap_or_default();
+            )?;
 
         let mut outcome = GmailLabelSyncOutcome::default();
 
@@ -798,25 +1010,10 @@ impl GmailSyncWorker {
         Ok(outcome)
     }
 
-    /// Poll for new messages using the Gmail History API (delta sync).
-    async fn poll_changes(&self) -> Result<()> {
-        let cursor = self
-            .base
-            .store
-            .get_sync_cursor(&self.base.account_id)
-            .ok()
-            .flatten();
-        let history_id = match cursor {
-            Some(id) if !id.is_empty() => id,
-            _ => {
-                debug!("No history cursor, doing full re-sync");
-                return self.initial_sync().await;
-            }
-        };
-
-        let history_cursor = history_id.clone();
+    async fn replay_gmail_history(&self, history_id: &str) -> Result<GmailHistoryReplayOutcome> {
+        let history_cursor = history_id.to_string();
         let provider = Arc::clone(&self.provider);
-        let history = collect_paginated_gmail_history(&history_id, move |page_token| {
+        let history = collect_paginated_gmail_history(history_id, move |page_token| {
             let provider = Arc::clone(&provider);
             let history_cursor = history_cursor.clone();
             async move {
@@ -854,23 +1051,12 @@ impl GmailSyncWorker {
         .await?;
 
         if history.cursor_expired {
-            warn!(
-                "Gmail history cursor expired for account {}; running a full resync",
-                self.base.account_id
-            );
-            self.base
-                .store
-                .update_sync_state(&self.base.account_id, |state| {
-                    state.last_sync_cursor = None;
-                })?;
-            return self.initial_sync().await;
+            return Ok(GmailHistoryReplayOutcome::CursorExpired);
         }
 
         let mut new_ids = Vec::new();
         let mut deleted_ids = Vec::new();
         let mut failure_count = 0usize;
-        let label_mutations = gmail_history_label_mutations(&history.entries);
-        let flag_changes = gmail_history_flag_changes(&history.entries);
 
         for entry in &history.entries {
             if let Some(ref added) = entry.messages_added {
@@ -892,111 +1078,16 @@ impl GmailSyncWorker {
             .into_iter()
             .map(|folder| (folder.remote_id, folder.id))
             .collect();
-
-        for change in flag_changes {
-            match self
-                .base
-                .store
-                .find_message_id_by_remote(&self.base.account_id, &change.remote_id)
-            {
-                Ok(Some(local_id)) => {
-                    match self.base.store.update_message_flags(
-                        &local_id,
-                        change.is_read,
-                        change.is_starred,
-                    ) {
-                        Ok(()) => self.emit_message_refresh(&local_id),
-                        Err(e) => {
-                            failure_count += 1;
-                            warn!(
-                                "Failed to update Gmail flags for message {}: {}",
-                                change.remote_id, e
-                            );
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    failure_count += 1;
-                    warn!(
-                        "Failed to look up Gmail flag-change message {}: {}",
-                        change.remote_id, e
-                    );
-                }
-            }
+        for local_id in apply_gmail_history_mutations(
+            &self.base.store,
+            &self.base.account_id,
+            &folders_by_remote,
+            &history.entries,
+        )? {
+            self.emit_message_refresh(&local_id);
         }
-
-        // Handle deletions
         if !deleted_ids.is_empty() {
-            for remote_id in &deleted_ids {
-                match self
-                    .base
-                    .store
-                    .find_message_id_by_remote(&self.base.account_id, remote_id)
-                {
-                    Ok(Some(local_id)) => match self.base.store.soft_delete_message(&local_id) {
-                        Ok(()) => self.emit_message_refresh(&local_id),
-                        Err(e) => {
-                            failure_count += 1;
-                            warn!(
-                                "Failed to soft-delete Gmail history message {}: {}",
-                                remote_id, e
-                            );
-                        }
-                    },
-                    Ok(None) => {}
-                    Err(e) => {
-                        failure_count += 1;
-                        warn!(
-                            "Failed to look up deleted Gmail message {}: {}",
-                            remote_id, e
-                        );
-                    }
-                }
-            }
-            info!("Deleted {} messages via history", deleted_ids.len());
-        }
-
-        for mutation in label_mutations {
-            if visible_label_ids(std::slice::from_ref(&mutation.label_id)).is_empty() {
-                continue;
-            }
-            let remote_id = mutation.remote_id;
-            match self
-                .base
-                .store
-                .find_message_id_by_remote(&self.base.account_id, &remote_id)
-            {
-                Ok(Some(local_id)) => {
-                    if let Some(folder_id) = folders_by_remote.get(&mutation.label_id) {
-                        let result = match mutation.action {
-                            GmailHistoryLabelAction::Add => {
-                                self.base.store.add_message_to_folder(&local_id, folder_id)
-                            }
-                            GmailHistoryLabelAction::Remove => self
-                                .base
-                                .store
-                                .remove_message_from_folder(&local_id, folder_id),
-                        };
-                        if let Err(e) = result {
-                            failure_count += 1;
-                            warn!(
-                                "Failed to apply Gmail label {} {:?} for message {}: {}",
-                                mutation.label_id, mutation.action, remote_id, e
-                            );
-                        }
-                    }
-                    self.emit_message_refresh(&local_id);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    failure_count += 1;
-                    warn!(
-                        "Failed to look up Gmail label-change message {}: {}",
-                        remote_id, e
-                    );
-                }
-            }
+            info!("Applied {} Gmail history deletions", deleted_ids.len());
         }
 
         let new_ids = filter_deleted_history_additions(new_ids, &deleted_ids);
@@ -1089,8 +1180,7 @@ impl GmailSyncWorker {
                 let mut thread_mappings = self
                     .base
                     .store
-                    .get_thread_mappings_for_refs(&self.base.account_id, &ref_ids)
-                    .unwrap_or_default();
+                    .get_thread_mappings_for_refs(&self.base.account_id, &ref_ids)?;
 
                 // Phase 3: store all fetched messages.
                 for fetched in fetched_messages {
@@ -1112,22 +1202,50 @@ impl GmailSyncWorker {
             }
         }
 
-        // Update cursor
-        if let Some(new_hid) = history.history_id {
-            if can_advance_gmail_cursor(failure_count) {
-                let _ = self
-                    .base
-                    .store
-                    .set_sync_cursor(&self.base.account_id, &new_hid);
-            } else {
-                warn!(
-                    "Gmail history sync had {} failures; keeping previous history cursor",
-                    failure_count
-                );
-            }
+        if failure_count > 0 {
+            return Err(PebbleError::Network(format!(
+                "Gmail history replay had {failure_count} failures"
+            )));
         }
 
-        Ok(())
+        Ok(GmailHistoryReplayOutcome::Applied(history.history_id))
+    }
+
+    /// Poll for new messages using the Gmail History API (delta sync).
+    async fn poll_changes(&self) -> Result<()> {
+        let sync_state = self
+            .base
+            .store
+            .get_sync_state(&self.base.account_id)?
+            .unwrap_or_default();
+        let history_id = match gmail_sync_dispatch(&sync_state) {
+            GmailSyncDispatch::History(id) => id,
+            GmailSyncDispatch::Bootstrap => {
+                debug!("No history cursor or the scope changed; performing bootstrap sync");
+                return self.initial_sync().await;
+            }
+        };
+
+        match replay_gmail_history_and_checkpoint(
+            || self.replay_gmail_history(&history_id),
+            |cursor| {
+                self.base
+                    .store
+                    .set_sync_cursor(&self.base.account_id, cursor)
+            },
+        )
+        .await?
+        {
+            GmailHistoryReplayOutcome::CursorExpired => {
+                warn!(
+                    "Gmail history cursor expired for account {}; running a full resync",
+                    self.base.account_id
+                );
+                self.initial_sync().await
+            }
+            GmailHistoryReplayOutcome::Applied(Some(_)) => Ok(()),
+            GmailHistoryReplayOutcome::Applied(None) => Ok(()),
+        }
     }
 
     async fn run_poll_cycle(&self, backoff: &mut SyncBackoff, allow_circuit_attempt: bool) {
@@ -1185,24 +1303,23 @@ impl GmailSyncWorker {
             return;
         }
 
-        let stored_cursor = self
+        let startup_dispatch = self
             .base
             .store
-            .get_sync_cursor(&self.base.account_id)
-            .ok()
-            .flatten();
+            .get_sync_state(&self.base.account_id)
+            .map(|state| gmail_sync_dispatch(&state.unwrap_or_default()));
 
         // Initial startup pass. Existing accounts must use Gmail History delta;
         // otherwise startup can skip older changes outside the latest-label fetch
         // window and then incorrectly advance the cursor.
         self.base.emit_sync_started("initial");
-        let startup_result = if should_use_gmail_history_sync_on_startup(stored_cursor.as_deref()) {
-            match self.refresh_folders().await {
+        let startup_result = match startup_dispatch {
+            Ok(GmailSyncDispatch::History(_)) => match self.refresh_folders().await {
                 Ok(()) => self.poll_changes().await,
                 Err(e) => Err(e),
-            }
-        } else {
-            self.initial_sync().await
+            },
+            Ok(GmailSyncDispatch::Bootstrap) => self.initial_sync().await,
+            Err(error) => Err(error),
         };
 
         if let Err(e) = startup_result {
@@ -1270,8 +1387,535 @@ impl GmailSyncWorker {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pebble_core::{Folder, FolderRole, FolderType};
+    use pebble_core::{Account, Folder, FolderRole, FolderType, Message, ProviderType};
     use std::collections::VecDeque;
+
+    fn gmail_test_message(id: &str, remote_id: &str) -> Message {
+        let now = now_timestamp();
+        Message {
+            id: id.to_string(),
+            account_id: "gmail-account".to_string(),
+            remote_id: remote_id.to_string(),
+            message_id_header: None,
+            in_reply_to: None,
+            references_header: None,
+            thread_id: None,
+            subject: id.to_string(),
+            snippet: String::new(),
+            from_address: String::new(),
+            from_name: String::new(),
+            to_list: Vec::new(),
+            cc_list: Vec::new(),
+            bcc_list: Vec::new(),
+            body_text: String::new(),
+            body_html_raw: String::new(),
+            has_attachments: false,
+            is_read: true,
+            is_starred: true,
+            is_draft: false,
+            date: now,
+            remote_version: None,
+            is_deleted: false,
+            deleted_at: None,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    fn gmail_test_folder(id: &str, remote_id: &str) -> Folder {
+        Folder {
+            id: id.to_string(),
+            account_id: "gmail-account".to_string(),
+            remote_id: remote_id.to_string(),
+            name: remote_id.to_string(),
+            folder_type: FolderType::Label,
+            role: if remote_id == "INBOX" {
+                Some(FolderRole::Inbox)
+            } else {
+                None
+            },
+            parent_id: None,
+            color: None,
+            is_system: remote_id == "INBOX",
+            sort_order: 0,
+        }
+    }
+
+    fn gmail_test_account() -> Account {
+        let now = now_timestamp();
+        Account {
+            account_label: None,
+            provider_display_name: None,
+            id: "gmail-account".to_string(),
+            email: "gmail@example.com".to_string(),
+            display_name: "Gmail".to_string(),
+            color: None,
+            provider: ProviderType::Gmail,
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    struct GmailTestServer {
+        endpoint: String,
+        requests: mpsc::UnboundedReceiver<String>,
+        responses: mpsc::UnboundedSender<(u16, String)>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl GmailTestServer {
+        async fn next_request(&mut self) -> String {
+            tokio::time::timeout(std::time::Duration::from_secs(10), self.requests.recv())
+                .await
+                .expect("timed out waiting for Gmail request")
+                .expect("Gmail test server stopped")
+        }
+
+        fn respond(&self, status: u16, body: &str) {
+            self.responses
+                .send((status, body.to_string()))
+                .expect("Gmail test server stopped");
+        }
+
+        fn stop(self) {
+            self.task.abort();
+        }
+    }
+
+    async fn start_gmail_test_server() -> GmailTestServer {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let (request_tx, requests) = mpsc::unbounded_channel();
+        let (responses, mut response_rx) = mpsc::unbounded_channel::<(u16, String)>();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut request = Vec::new();
+                let mut buffer = [0; 1024];
+                loop {
+                    let Ok(count) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if count == 0 {
+                        return;
+                    }
+                    request.extend_from_slice(&buffer[..count]);
+                    if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                let request_path = request_line
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or_default()
+                    .to_string();
+                if request_tx.send(request_path).is_err() {
+                    break;
+                }
+                let Some((status, body)) = response_rx.recv().await else {
+                    break;
+                };
+                let response = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        });
+        GmailTestServer {
+            endpoint,
+            requests,
+            responses,
+            task,
+        }
+    }
+
+    fn prepare_gmail_sync_store(saved_since: i64, current_since: i64) -> Arc<Store> {
+        let store = Arc::new(Store::open_in_memory().unwrap());
+        store.insert_account(&gmail_test_account()).unwrap();
+        for folder in [
+            gmail_test_folder("gmail-inbox", "INBOX"),
+            gmail_test_folder("gmail-projects", "Label_Projects"),
+            gmail_test_folder("gmail-keep", "Label_Keep"),
+        ] {
+            store.insert_folder(&folder).unwrap();
+        }
+        store
+            .update_sync_state("gmail-account", |state| {
+                state.last_sync_cursor = Some("history-old".to_string());
+                state.sync_since = Some(current_since);
+                state.gmail_sync_since = Some(saved_since);
+                state.has_gmail_sync_scope = true;
+            })
+            .unwrap();
+        store
+    }
+
+    fn gmail_test_worker(store: Arc<Store>, endpoint: String) -> GmailSyncWorker {
+        let provider = Arc::new(GmailProvider::new("test-token".to_string()));
+        provider.set_test_api_endpoint(endpoint);
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        GmailSyncWorker::new(
+            "gmail-account",
+            provider,
+            store,
+            stop_rx,
+            std::env::temp_dir().join(new_id()),
+        )
+    }
+
+    fn gmail_labels_response() -> &'static str {
+        r#"{"labels":[{"id":"INBOX","name":"Inbox","type":"system"},{"id":"Label_Projects","name":"Projects","type":"user"},{"id":"Label_Keep","name":"Keep","type":"user"}]}"#
+    }
+
+    async fn respond_to_request(
+        server: &mut GmailTestServer,
+        observed: &mut Vec<String>,
+        expected: &str,
+        status: u16,
+        body: &str,
+    ) -> String {
+        let request = server.next_request().await;
+        assert!(
+            request.contains(expected),
+            "expected {expected:?} in request {request:?}"
+        );
+        observed.push(request.clone());
+        server.respond(status, body);
+        request
+    }
+
+    async fn respond_to_empty_bootstrap_labels(
+        server: &mut GmailTestServer,
+        observed: &mut Vec<String>,
+        count: usize,
+    ) {
+        for _ in 0..count {
+            respond_to_request(
+                server,
+                observed,
+                "/messages?labelIds=",
+                200,
+                r#"{"messages":[]}"#,
+            )
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn scope_mismatch_poll_replays_history_before_bootstrap_checkpoint() {
+        let store = prepare_gmail_sync_store(100, 200);
+        let inbox_id = "gmail-inbox".to_string();
+        let projects_id = "gmail-projects".to_string();
+        let keep_id = "gmail-keep".to_string();
+        let flag_message = gmail_test_message("flag-local", "flag-message");
+        let deleted_message = gmail_test_message("deleted-local", "deleted-message");
+        let removed_label_message = gmail_test_message("removed-local", "removed-label");
+        let added_label_message = gmail_test_message("added-local", "added-label");
+        for message in [
+            &flag_message,
+            &deleted_message,
+            &removed_label_message,
+            &added_label_message,
+        ] {
+            store
+                .insert_message(message, std::slice::from_ref(&inbox_id))
+                .unwrap();
+        }
+        store
+            .add_message_to_folder(&removed_label_message.id, &projects_id)
+            .unwrap();
+
+        let mut server = start_gmail_test_server().await;
+        let worker = gmail_test_worker(Arc::clone(&store), server.endpoint.clone());
+        let worker_task = tokio::spawn(async move { worker.poll_changes().await });
+        let mut observed = Vec::new();
+
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/labels",
+            200,
+            gmail_labels_response(),
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/profile",
+            200,
+            r#"{"emailAddress":"gmail@example.com","historyId":"profile-checkpoint"}"#,
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/history?startHistoryId=history-old",
+            200,
+            r#"{"history":[{"labelsAdded":[{"message":{"id":"flag-message"},"labelIds":["UNREAD"]},{"message":{"id":"added-label"},"labelIds":["Label_Keep"]}]},{"labelsRemoved":[{"message":{"id":"flag-message"},"labelIds":["STARRED"]},{"message":{"id":"removed-label"},"labelIds":["Label_Projects"]}]},{"messagesDeleted":[{"message":{"id":"deleted-message"}}]}],"historyId":"history-replayed"}"#,
+        )
+        .await;
+
+        let bootstrap_request = server.next_request().await;
+        assert!(bootstrap_request.contains("/messages?labelIds="));
+        observed.push(bootstrap_request.clone());
+        let state = store.get_sync_state("gmail-account").unwrap().unwrap();
+        assert_eq!(state.last_sync_cursor.as_deref(), Some("history-old"));
+        assert_eq!(state.gmail_sync_since, Some(100));
+        assert_eq!(state.sync_since, Some(200));
+
+        let flag = store.get_message(&flag_message.id).unwrap().unwrap();
+        assert!(!flag.is_read);
+        assert!(!flag.is_starred);
+        assert!(
+            store
+                .get_message(&deleted_message.id)
+                .unwrap()
+                .unwrap()
+                .is_deleted
+        );
+        let removed_folders = store
+            .get_message_folder_ids(&removed_label_message.id)
+            .unwrap();
+        assert!(!removed_folders.contains(&projects_id));
+        let added_folders = store
+            .get_message_folder_ids(&added_label_message.id)
+            .unwrap();
+        assert!(added_folders.contains(&keep_id));
+
+        server.respond(200, r#"{"messages":[]}"#);
+        respond_to_empty_bootstrap_labels(&mut server, &mut observed, 2).await;
+        worker_task.await.unwrap().unwrap();
+
+        assert!(observed[1].contains("/profile"));
+        assert!(observed[2].contains("/history?startHistoryId=history-old"));
+        let state = store.get_sync_state("gmail-account").unwrap().unwrap();
+        assert_eq!(
+            state.last_sync_cursor.as_deref(),
+            Some("profile-checkpoint")
+        );
+        assert_eq!(state.gmail_sync_since, Some(200));
+        assert!(state.has_gmail_sync_scope);
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn expired_history_initial_sync_refreshes_folderless_metadata_without_bodies() {
+        let store = prepare_gmail_sync_store(100, 200);
+        let folderless = gmail_test_message("folderless-local", "folderless-cached");
+        let deleted = gmail_test_message("deleted-local", "deleted-cached");
+        store.insert_message(&folderless, &[]).unwrap();
+        store
+            .insert_message(&deleted, &["gmail-inbox".to_string()])
+            .unwrap();
+
+        let mut server = start_gmail_test_server().await;
+        let worker = gmail_test_worker(Arc::clone(&store), server.endpoint.clone());
+        let worker_task = tokio::spawn(async move { worker.poll_changes().await });
+        let mut observed = Vec::new();
+
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/labels",
+            200,
+            gmail_labels_response(),
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/profile",
+            200,
+            r#"{"emailAddress":"gmail@example.com","historyId":"profile-checkpoint"}"#,
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/history?startHistoryId=history-old",
+            404,
+            r#"{"error":"history expired"}"#,
+        )
+        .await;
+
+        for _ in 0..2 {
+            let request = server.next_request().await;
+            assert!(request.contains("?format=minimal"), "{request}");
+            observed.push(request.clone());
+            if request.contains("/messages/folderless-cached?") {
+                server.respond(
+                    200,
+                    r#"{"id":"folderless-cached","labelIds":["UNREAD","STARRED","Label_Keep"]}"#,
+                );
+            } else if request.contains("/messages/deleted-cached?") {
+                server.respond(404, r#"{"error":"not found"}"#);
+            } else {
+                panic!("unexpected metadata request: {request}");
+            }
+        }
+
+        let bootstrap_request = server.next_request().await;
+        assert!(bootstrap_request.contains("/messages?labelIds="));
+        observed.push(bootstrap_request.clone());
+        let state = store.get_sync_state("gmail-account").unwrap().unwrap();
+        assert_eq!(state.last_sync_cursor.as_deref(), Some("history-old"));
+        assert_eq!(state.gmail_sync_since, Some(100));
+
+        server.respond(200, r#"{"messages":[]}"#);
+        respond_to_empty_bootstrap_labels(&mut server, &mut observed, 2).await;
+        worker_task.await.unwrap().unwrap();
+
+        let folderless = store.get_message(&folderless.id).unwrap().unwrap();
+        assert!(!folderless.is_read);
+        assert!(folderless.is_starred);
+        assert!(store
+            .get_message_folder_ids(&folderless.id)
+            .unwrap()
+            .contains(&"gmail-keep".to_string()));
+        assert!(store.get_message(&deleted.id).unwrap().unwrap().is_deleted);
+        assert!(observed
+            .iter()
+            .all(|request| !request.contains("format=full") && !request.contains("/attachments/")));
+        assert_eq!(
+            store
+                .get_sync_state("gmail-account")
+                .unwrap()
+                .unwrap()
+                .last_sync_cursor
+                .as_deref(),
+            Some("profile-checkpoint")
+        );
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn expired_history_metadata_failure_keeps_old_cursor_and_scope() {
+        let store = prepare_gmail_sync_store(100, 200);
+        let folderless = gmail_test_message("folderless-local", "folderless-failure");
+        store.insert_message(&folderless, &[]).unwrap();
+
+        let mut server = start_gmail_test_server().await;
+        let worker = gmail_test_worker(Arc::clone(&store), server.endpoint.clone());
+        let worker_task = tokio::spawn(async move { worker.poll_changes().await });
+        let mut observed = Vec::new();
+
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/labels",
+            200,
+            gmail_labels_response(),
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/profile",
+            200,
+            r#"{"emailAddress":"gmail@example.com","historyId":"profile-checkpoint"}"#,
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/history?startHistoryId=history-old",
+            404,
+            r#"{"error":"history expired"}"#,
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/messages/folderless-failure?format=minimal",
+            500,
+            r#"{"error":"temporarily unavailable"}"#,
+        )
+        .await;
+
+        assert!(worker_task.await.unwrap().is_err());
+        let state = store.get_sync_state("gmail-account").unwrap().unwrap();
+        assert_eq!(state.last_sync_cursor.as_deref(), Some("history-old"));
+        assert_eq!(state.gmail_sync_since, Some(100));
+        assert_eq!(state.sync_since, Some(200));
+        assert!(!observed
+            .iter()
+            .any(|request| request.contains("/messages?labelIds=")));
+        server.stop();
+    }
+
+    #[tokio::test]
+    async fn expired_history_bootstrap_failure_keeps_old_cursor_and_scope() {
+        let store = prepare_gmail_sync_store(100, 200);
+        let folderless = gmail_test_message("folderless-local", "folderless-bootstrap");
+        store.insert_message(&folderless, &[]).unwrap();
+
+        let mut server = start_gmail_test_server().await;
+        let worker = gmail_test_worker(Arc::clone(&store), server.endpoint.clone());
+        let worker_task = tokio::spawn(async move { worker.initial_sync().await });
+        let mut observed = Vec::new();
+
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/labels",
+            200,
+            gmail_labels_response(),
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/profile",
+            200,
+            r#"{"emailAddress":"gmail@example.com","historyId":"profile-checkpoint"}"#,
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/history?startHistoryId=history-old",
+            404,
+            r#"{"error":"history expired"}"#,
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/messages/folderless-bootstrap?format=minimal",
+            200,
+            r#"{"id":"folderless-bootstrap","labelIds":["INBOX"]}"#,
+        )
+        .await;
+        respond_to_request(
+            &mut server,
+            &mut observed,
+            "/messages?labelIds=",
+            500,
+            r#"{"error":"bootstrap failed"}"#,
+        )
+        .await;
+        respond_to_empty_bootstrap_labels(&mut server, &mut observed, 2).await;
+
+        assert!(worker_task.await.unwrap().is_err());
+        let state = store.get_sync_state("gmail-account").unwrap().unwrap();
+        assert_eq!(state.last_sync_cursor.as_deref(), Some("history-old"));
+        assert_eq!(state.gmail_sync_since, Some(100));
+        assert_eq!(state.sync_since, Some(200));
+        server.stop();
+    }
 
     #[test]
     fn test_build_sync_label_ids_includes_visible_custom_labels() {
@@ -1400,10 +2044,183 @@ mod tests {
     }
 
     #[test]
-    fn gmail_startup_uses_history_sync_when_cursor_exists() {
-        assert!(!should_use_gmail_history_sync_on_startup(None));
-        assert!(!should_use_gmail_history_sync_on_startup(Some("")));
-        assert!(should_use_gmail_history_sync_on_startup(Some("history-1")));
+    fn scope_mismatch_bootstrap_replays_pending_flags_deletions_and_labels() {
+        let sync_state = pebble_store::accounts::SyncState {
+            last_sync_cursor: Some("history-old".to_string()),
+            sync_since: Some(86_400),
+            gmail_sync_since: Some(0),
+            has_gmail_sync_scope: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            gmail_sync_dispatch(&sync_state),
+            GmailSyncDispatch::Bootstrap
+        );
+        let history_cursor = saved_gmail_history_cursor(&sync_state);
+        assert_eq!(history_cursor.as_deref(), Some("history-old"));
+
+        let store = Store::open_in_memory().unwrap();
+        store.insert_account(&gmail_test_account()).unwrap();
+        let inbox = gmail_test_folder("gmail-inbox", "INBOX");
+        let projects = gmail_test_folder("gmail-projects", "Label_Projects");
+        let keep = gmail_test_folder("gmail-keep", "Label_Keep");
+        for folder in [&inbox, &projects, &keep] {
+            store.insert_folder(folder).unwrap();
+        }
+        let flag_message = gmail_test_message("local-flag", "flag-message");
+        let deleted_message = gmail_test_message("local-deleted", "deleted-message");
+        let removed_label_message = gmail_test_message("local-removed-label", "removed-label");
+        let added_label_message = gmail_test_message("local-added-label", "added-label");
+        for message in [
+            &flag_message,
+            &deleted_message,
+            &removed_label_message,
+            &added_label_message,
+        ] {
+            store
+                .insert_message(message, std::slice::from_ref(&inbox.id))
+                .unwrap();
+        }
+        store
+            .add_message_to_folder(&removed_label_message.id, &projects.id)
+            .unwrap();
+
+        let page = serde_json::from_value::<GmailHistoryPage>(serde_json::json!({
+            "history": [
+                {"labelsAdded": [
+                    {"message": {"id": "flag-message"}, "labelIds": ["UNREAD"]},
+                    {"message": {"id": "added-label"}, "labelIds": ["Label_Keep"]}
+                ]},
+                {"labelsRemoved": [
+                    {"message": {"id": "flag-message"}, "labelIds": ["STARRED"]},
+                    {"message": {"id": "removed-label"}, "labelIds": ["Label_Projects"]}
+                ]},
+                {"messagesDeleted": [{"message": {"id": "deleted-message"}}]}
+            ]
+        }))
+        .unwrap();
+        let folders_by_remote = HashMap::from([
+            ("INBOX".to_string(), inbox.id.clone()),
+            ("Label_Projects".to_string(), projects.id.clone()),
+            ("Label_Keep".to_string(), keep.id.clone()),
+        ]);
+
+        apply_gmail_history_mutations(
+            &store,
+            "gmail-account",
+            &folders_by_remote,
+            &page.history.unwrap(),
+        )
+        .unwrap();
+
+        let updated_flag = store.get_message(&flag_message.id).unwrap().unwrap();
+        assert!(!updated_flag.is_read);
+        assert!(!updated_flag.is_starred);
+        assert!(
+            store
+                .get_message(&deleted_message.id)
+                .unwrap()
+                .unwrap()
+                .is_deleted
+        );
+        assert!(!store
+            .get_message_folder_ids(&removed_label_message.id)
+            .unwrap()
+            .contains(&projects.id));
+        assert!(store
+            .get_message_folder_ids(&added_label_message.id)
+            .unwrap()
+            .contains(&keep.id));
+    }
+
+    #[tokio::test]
+    async fn failed_gmail_history_replay_does_not_checkpoint_cursor() {
+        let mut checkpoint_count = 0;
+        let result = replay_gmail_history_and_checkpoint(
+            || async {
+                Err(PebbleError::Network(
+                    "history event application failed".to_string(),
+                ))
+            },
+            |_| {
+                checkpoint_count += 1;
+                Ok(())
+            },
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(checkpoint_count, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_gmail_history_replay_does_not_checkpoint_cursor() {
+        let mut checkpoint_count = 0;
+        let outcome = replay_gmail_history_and_checkpoint(
+            || async { Ok(GmailHistoryReplayOutcome::CursorExpired) },
+            |_| {
+                checkpoint_count += 1;
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(matches!(outcome, GmailHistoryReplayOutcome::CursorExpired));
+        assert_eq!(checkpoint_count, 0);
+    }
+
+    #[tokio::test]
+    async fn expired_gmail_metadata_failure_is_retryable_without_checkpoint() {
+        let store = Store::open_in_memory().unwrap();
+        store.insert_account(&gmail_test_account()).unwrap();
+        store
+            .set_sync_cursor("gmail-account", "history-old")
+            .unwrap();
+        store
+            .update_sync_state("gmail-account", |state| {
+                state.gmail_sync_since = Some(86_400);
+                state.has_gmail_sync_scope = true;
+            })
+            .unwrap();
+
+        let error = fetch_cached_gmail_metadata(vec!["cached-message".to_string()], |_| async {
+            Err(PebbleError::Network(
+                "metadata service unavailable".to_string(),
+            ))
+        })
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains("metadata service unavailable"));
+        let state = store.get_sync_state("gmail-account").unwrap().unwrap();
+        assert_eq!(state.last_sync_cursor.as_deref(), Some("history-old"));
+        assert_eq!(state.gmail_sync_since, Some(86_400));
+    }
+
+    #[test]
+    fn gmail_scope_dispatch_retries_partial_backfill_for_expansion_and_all_mail() {
+        let mut state = pebble_store::accounts::SyncState {
+            last_sync_cursor: Some("history-old".to_string()),
+            sync_since: Some(0),
+            gmail_sync_since: Some(86_400),
+            has_gmail_sync_scope: true,
+            ..Default::default()
+        };
+
+        assert_eq!(gmail_sync_dispatch(&state), GmailSyncDispatch::Bootstrap);
+        assert!(!can_advance_gmail_cursor(1));
+        assert_eq!(gmail_sync_dispatch(&state), GmailSyncDispatch::Bootstrap);
+
+        state.sync_since = None;
+        assert_eq!(gmail_sync_dispatch(&state), GmailSyncDispatch::Bootstrap);
+
+        state.gmail_sync_since = None;
+        state.last_sync_cursor = Some("history-new".to_string());
+        assert_eq!(
+            gmail_sync_dispatch(&state),
+            GmailSyncDispatch::History("history-new".to_string())
+        );
     }
 
     #[tokio::test]

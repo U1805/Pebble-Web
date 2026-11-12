@@ -335,6 +335,49 @@ struct ImapFolderCursor {
     uidvalidity: Option<u64>,
     last_uid: Option<u32>,
     highest_modseq: Option<u64>,
+    #[serde(default)]
+    sync_since: Option<i64>,
+    #[serde(default)]
+    has_sync_scope: bool,
+    #[serde(default)]
+    scope_backfill_required: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct ImapHistorySyncOutcome {
+    count: u32,
+    uid_next: Option<u32>,
+}
+
+fn imap_incremental_cursor_uid(cursor: &ImapFolderCursor) -> Option<u32> {
+    (!cursor.scope_backfill_required)
+        .then_some(cursor.last_uid)
+        .flatten()
+}
+
+fn completed_imap_history_high_water(
+    previous_uid: Option<u32>,
+    uid_next: Option<u32>,
+    local_max_uid: Option<u32>,
+) -> Option<u32> {
+    [
+        previous_uid,
+        uid_next.and_then(|next| next.checked_sub(1)),
+        local_max_uid,
+    ]
+    .into_iter()
+    .flatten()
+    .max()
+}
+
+fn mark_imap_backfill_complete(cursor: &mut ImapFolderCursor, snapshot_uid_next: Option<u32>) {
+    if cursor.scope_backfill_required && snapshot_uid_next.is_some() {
+        cursor.scope_backfill_required = false;
+    }
+}
+
+fn set_imap_cursor_modseq(cursor: &mut ImapFolderCursor, new_modseq: u64) {
+    cursor.highest_modseq = Some(new_modseq);
 }
 
 fn parse_imap_folder_cursor(state: Option<&str>) -> ImapFolderCursor {
@@ -386,12 +429,32 @@ fn prepare_imap_folder_cursor_for_status(
     if uidvalidity_changed {
         cursor.last_uid = None;
         cursor.highest_modseq = None;
+        cursor.scope_backfill_required = true;
     }
     if uidvalidity.is_some() {
         cursor.uidvalidity = uidvalidity;
     }
     if !uidvalidity_changed && highest_modseq.is_some() {
         cursor.highest_modseq = highest_modseq;
+    }
+    cursor
+}
+
+fn prepare_imap_folder_cursor_for_sync_scope(
+    mut cursor: ImapFolderCursor,
+    sync_since: Option<i64>,
+) -> ImapFolderCursor {
+    let scope_matches = if cursor.has_sync_scope {
+        cursor.sync_since == sync_since
+    } else {
+        sync_since.is_none()
+    };
+    if !scope_matches {
+        cursor.sync_since = sync_since;
+        cursor.has_sync_scope = true;
+        cursor.scope_backfill_required = true;
+    } else if !cursor.has_sync_scope && cursor.last_uid.is_none() {
+        cursor.scope_backfill_required = true;
     }
     cursor
 }
@@ -521,6 +584,13 @@ fn history_page_ranges(exists: u32, page_size: u32) -> Vec<(u32, u32)> {
         end = start - 1;
     }
     ranges
+}
+
+fn imap_uidvalidity_snapshot_plan(
+    exists: u32,
+    uid_next: Option<u32>,
+) -> (Vec<(u32, u32)>, Option<u32>) {
+    (history_page_ranges(exists, HISTORY_PAGE_SIZE), uid_next)
 }
 
 fn should_include_discovered_imap_folder(
@@ -837,36 +907,42 @@ impl SyncWorker {
         refreshed
     }
 
-    fn stored_imap_folder_cursor(&self, folder: &pebble_core::Folder) -> ImapFolderCursor {
+    fn stored_imap_folder_cursor(&self, folder: &pebble_core::Folder) -> Result<ImapFolderCursor> {
         let state = self
             .base
             .store
-            .get_folder_sync_state(&self.base.account_id, &folder.id)
-            .ok()
-            .flatten();
-        let mut cursor = parse_imap_folder_cursor(state.as_deref());
+            .get_folder_sync_state(&self.base.account_id, &folder.id)?;
+        let sync_since = self
+            .base
+            .store
+            .get_sync_state(&self.base.account_id)?
+            .and_then(|state| state.sync_since);
+        let mut cursor = prepare_imap_folder_cursor_for_sync_scope(
+            parse_imap_folder_cursor(state.as_deref()),
+            sync_since,
+        );
         let has_failures = self
             .base
             .store
-            .has_sync_failures_for_folder(&self.base.account_id, &folder.id)
-            .unwrap_or(false);
-        if cursor.last_uid.is_none() && can_advance_imap_folder_cursor(has_failures) {
+            .has_sync_failures_for_folder(&self.base.account_id, &folder.id)?;
+        if cursor.last_uid.is_none()
+            && !cursor.scope_backfill_required
+            && can_advance_imap_folder_cursor(has_failures)
+        {
             cursor.last_uid = self
                 .base
                 .store
-                .get_max_remote_id(&self.base.account_id, &folder.id)
-                .ok()
-                .flatten()
+                .get_max_remote_id(&self.base.account_id, &folder.id)?
                 .and_then(|s| s.parse::<u32>().ok());
         }
-        cursor
+        Ok(cursor)
     }
 
     async fn try_imap_folder_cursor_for_sync(
         &self,
         folder: &pebble_core::Folder,
     ) -> Result<(ImapFolderCursor, bool)> {
-        let cursor = self.stored_imap_folder_cursor(folder);
+        let cursor = self.stored_imap_folder_cursor(folder)?;
         if !should_attempt_imap_remote_folder(folder) {
             return Ok((cursor, false));
         }
@@ -887,10 +963,11 @@ impl SyncWorker {
         ))
     }
 
-    fn persist_imap_folder_cursor_after_sync(
+    async fn persist_imap_folder_cursor_after_sync(
         &self,
         folder: &pebble_core::Folder,
         mut cursor: ImapFolderCursor,
+        snapshot_uid_next: Option<u32>,
     ) -> Result<()> {
         if !can_advance_imap_folder_cursor(
             self.base
@@ -904,14 +981,21 @@ impl SyncWorker {
             return Ok(());
         }
 
-        if let Some(max_uid) = self
+        let sync_since = self
+            .base
+            .store
+            .get_sync_state(&self.base.account_id)?
+            .and_then(|state| state.sync_since);
+        cursor.sync_since = sync_since;
+        cursor.has_sync_scope = true;
+        mark_imap_backfill_complete(&mut cursor, snapshot_uid_next);
+        let local_max_uid = self
             .base
             .store
             .get_max_remote_id(&self.base.account_id, &folder.id)?
-            .and_then(|s| s.parse::<u32>().ok())
-        {
-            cursor.last_uid = Some(max_uid);
-        }
+            .and_then(|s| s.parse::<u32>().ok());
+        cursor.last_uid =
+            completed_imap_history_high_water(cursor.last_uid, snapshot_uid_next, local_max_uid);
         if let Some(state) = serialize_imap_folder_cursor(&cursor) {
             self.base
                 .store
@@ -960,7 +1044,18 @@ impl SyncWorker {
         let has_archive = remote_folders
             .iter()
             .any(|f| f.role == Some(pebble_core::FolderRole::Archive));
-        if !has_archive {
+        if has_archive {
+            if self.base.store.remove_empty_local_fallback_folder(
+                &self.base.account_id,
+                "__local_archive__",
+                pebble_core::FolderRole::Archive,
+            )? {
+                info!(
+                    "Removed local archive fallback for account {} now that the server has one",
+                    self.base.account_id
+                );
+            }
+        } else {
             let archive = pebble_core::Folder {
                 id: new_id(),
                 account_id: self.base.account_id.clone(),
@@ -1056,18 +1151,26 @@ impl SyncWorker {
         }
 
         let (cursor, uidvalidity_changed) = self.try_imap_folder_cursor_for_sync(folder).await?;
-        let since_uid = cursor.last_uid;
+        let since_uid = imap_incremental_cursor_uid(&cursor);
         let notify_new = should_notify_imap_startup_fetch(since_uid);
-        let count = if uidvalidity_changed {
-            self.reconcile_folder_after_uidvalidity_change(folder)
-                .await?
+        let (count, snapshot_uid_next) = if uidvalidity_changed {
+            let outcome = self
+                .reconcile_folder_after_uidvalidity_change(folder)
+                .await?;
+            (outcome.count, outcome.uid_next)
         } else if let Some(uid) = since_uid {
-            self.sync_folder(folder, Some(uid), 50, notify_new).await?
+            (
+                self.sync_folder(folder, Some(uid), 50, notify_new).await?,
+                None,
+            )
         } else {
             // No cursor yet (fresh account or folder whose local data was
             // cleared): backfill the full mailbox instead of fetching only
             // the most recent page.
-            self.sync_folder_history(folder, notify_new).await?
+            let outcome = self
+                .sync_folder_history_with_watermark(folder, notify_new)
+                .await?;
+            (outcome.count, outcome.uid_next)
         };
 
         if count > 0 {
@@ -1076,7 +1179,10 @@ impl SyncWorker {
                 count, folder.name
             );
         }
-        if let Err(e) = self.persist_imap_folder_cursor_after_sync(folder, cursor) {
+        if let Err(e) = self
+            .persist_imap_folder_cursor_after_sync(folder, cursor, snapshot_uid_next)
+            .await
+        {
             warn!("Failed to persist IMAP cursor for {}: {}", folder.name, e);
         }
 
@@ -1130,31 +1236,77 @@ impl SyncWorker {
         folder: &pebble_core::Folder,
         notify_new: bool,
     ) -> Result<u32> {
+        Ok(self
+            .sync_folder_history_with_watermark(folder, notify_new)
+            .await?
+            .count)
+    }
+
+    async fn sync_folder_history_with_watermark(
+        &self,
+        folder: &pebble_core::Folder,
+        notify_new: bool,
+    ) -> Result<ImapHistorySyncOutcome> {
         if Self::is_local_folder(folder) {
-            return Ok(0);
+            return Ok(ImapHistorySyncOutcome::default());
         }
 
-        let status = self
-            .provider
-            .inner()
-            .get_mailbox_status(&folder.remote_id)
-            .await?;
-        let ranges = history_page_ranges(status.exists, HISTORY_PAGE_SIZE);
+        let sync_since = self
+            .base
+            .store
+            .get_sync_state(&self.base.account_id)?
+            .and_then(|state| state.sync_since);
 
-        let mut total = 0u32;
-        for (index, (start_seq, end_seq)) in ranges.into_iter().enumerate() {
-            let raw_messages = self
+        let (bounded_uids, ranges, uid_next) = if let Some(cutoff) = sync_since {
+            let (uids, uid_next) = self
                 .provider
                 .inner()
-                .fetch_messages_page(&folder.remote_id, start_seq, end_seq)
+                .search_uids_since(&folder.remote_id, cutoff, None)
                 .await?;
-            let count = self
-                .store_fetched_messages(folder, raw_messages, notify_new && index == 0)
+            (Some(uids), Vec::new(), uid_next)
+        } else {
+            let status = self
+                .provider
+                .inner()
+                .get_mailbox_status(&folder.remote_id)
                 .await?;
-            total += count;
+            (
+                None,
+                history_page_ranges(status.exists, HISTORY_PAGE_SIZE),
+                status.uid_next,
+            )
+        };
+
+        let mut total = 0u32;
+        if let Some(uids) = bounded_uids {
+            for (index, page) in uids.chunks(HISTORY_PAGE_SIZE as usize).enumerate() {
+                let raw_messages = self
+                    .provider
+                    .inner()
+                    .fetch_messages_by_uids(&folder.remote_id, page)
+                    .await?;
+                total += self
+                    .store_fetched_messages(folder, raw_messages, notify_new && index == 0)
+                    .await?;
+            }
+        } else {
+            for (index, (start_seq, end_seq)) in ranges.into_iter().enumerate() {
+                let raw_messages = self
+                    .provider
+                    .inner()
+                    .fetch_messages_page(&folder.remote_id, start_seq, end_seq)
+                    .await?;
+                let count = self
+                    .store_fetched_messages(folder, raw_messages, notify_new && index == 0)
+                    .await?;
+                total += count;
+            }
         }
 
-        Ok(total)
+        Ok(ImapHistorySyncOutcome {
+            count: total,
+            uid_next,
+        })
     }
 
     /// UIDVALIDITY changes invalidate every numeric UID in one mailbox. Fetch
@@ -1164,13 +1316,13 @@ impl SyncWorker {
     async fn reconcile_folder_after_uidvalidity_change(
         &self,
         folder: &pebble_core::Folder,
-    ) -> Result<u32> {
+    ) -> Result<ImapHistorySyncOutcome> {
         let status = self
             .provider
             .inner()
             .get_mailbox_status(&folder.remote_id)
             .await?;
-        let ranges = history_page_ranges(status.exists, HISTORY_PAGE_SIZE);
+        let (ranges, uid_next) = imap_uidvalidity_snapshot_plan(status.exists, status.uid_next);
         let mut snapshot: Vec<pebble_store::messages::ImapFolderSnapshotMessage> = Vec::new();
         let mut thread_mappings = std::collections::HashMap::new();
         for (start_seq, end_seq) in ranges {
@@ -1327,7 +1479,10 @@ impl SyncWorker {
             });
         }
 
-        Ok(fresh_count)
+        Ok(ImapHistorySyncOutcome {
+            count: fresh_count,
+            uid_next,
+        })
     }
 
     /// Store a batch of raw fetched messages, resolving threads and
@@ -1648,18 +1803,23 @@ impl SyncWorker {
         }
 
         let (cursor, uidvalidity_changed) = self.try_imap_folder_cursor_for_sync(folder).await?;
-        let since_uid = cursor.last_uid;
+        let since_uid = imap_incremental_cursor_uid(&cursor);
 
-        let count = if uidvalidity_changed {
-            self.reconcile_folder_after_uidvalidity_change(folder)
-                .await?
+        let (count, snapshot_uid_next) = if uidvalidity_changed {
+            let outcome = self
+                .reconcile_folder_after_uidvalidity_change(folder)
+                .await?;
+            (outcome.count, outcome.uid_next)
         } else if let Some(uid) = since_uid {
-            self.sync_folder(folder, Some(uid), 50, true).await?
+            (self.sync_folder(folder, Some(uid), 50, true).await?, None)
         } else {
             // Folder was just added to the selection (or its cursor was
             // lost): backfill the full history before switching to
             // incremental polls.
-            self.sync_folder_history(folder, true).await?
+            let outcome = self
+                .sync_folder_history_with_watermark(folder, true)
+                .await?;
+            (outcome.count, outcome.uid_next)
         };
         if count > 0 {
             info!(
@@ -1667,7 +1827,10 @@ impl SyncWorker {
                 count, folder.name, self.base.account_id
             );
         }
-        if let Err(e) = self.persist_imap_folder_cursor_after_sync(folder, cursor) {
+        if let Err(e) = self
+            .persist_imap_folder_cursor_after_sync(folder, cursor, snapshot_uid_next)
+            .await
+        {
             warn!("Failed to persist IMAP cursor for {}: {}", folder.name, e);
         }
 
@@ -1721,7 +1884,7 @@ impl SyncWorker {
 
         // Read stored MODSEQ from this folder's cursor.
         let stored_modseq = self
-            .stored_imap_folder_cursor(folder)
+            .stored_imap_folder_cursor(folder)?
             .highest_modseq
             .unwrap_or(0);
 
@@ -1800,7 +1963,7 @@ impl SyncWorker {
 
             // Step 5: Persist new MODSEQ in cursor if we got one
             if new_modseq > 0 {
-                self.update_folder_cursor_modseq(folder, new_modseq);
+                self.update_folder_cursor_modseq(folder, new_modseq)?;
             }
         }
 
@@ -1837,15 +2000,20 @@ impl SyncWorker {
     }
 
     /// Update the MODSEQ portion of one folder cursor without changing its UID.
-    fn update_folder_cursor_modseq(&self, folder: &pebble_core::Folder, new_modseq: u64) {
-        let mut cursor = self.stored_imap_folder_cursor(folder);
-        cursor.highest_modseq = Some(new_modseq);
-        if let Some(state) = serialize_imap_folder_cursor(&cursor) {
-            let _ =
-                self.base
-                    .store
-                    .set_folder_sync_state(&self.base.account_id, &folder.id, &state);
-        }
+    fn update_folder_cursor_modseq(
+        &self,
+        folder: &pebble_core::Folder,
+        new_modseq: u64,
+    ) -> Result<()> {
+        let mut cursor = self.stored_imap_folder_cursor(folder)?;
+        set_imap_cursor_modseq(&mut cursor, new_modseq);
+        let state = serialize_imap_folder_cursor(&cursor).ok_or_else(|| {
+            PebbleError::Internal("Failed to serialize IMAP folder sync cursor".to_string())
+        })?;
+        self.base
+            .store
+            .set_folder_sync_state(&self.base.account_id, &folder.id, &state)?;
+        Ok(())
     }
 
     fn spawn_idle_watcher(
@@ -2558,12 +2726,76 @@ mod tests {
             uidvalidity: Some(1234),
             last_uid: Some(987),
             highest_modseq: Some(4567),
+            ..Default::default()
         };
 
         let json = serde_json::to_string(&cursor).unwrap();
         let decoded: ImapFolderCursor = serde_json::from_str(&json).unwrap();
 
         assert_eq!(decoded, cursor);
+    }
+
+    #[test]
+    fn imap_sync_scope_change_preserves_uidvalidity_but_restarts_history() {
+        let stored = ImapFolderCursor {
+            uidvalidity: Some(1234),
+            last_uid: Some(987),
+            sync_since: Some(86_400),
+            has_sync_scope: true,
+            ..Default::default()
+        };
+        let updated = prepare_imap_folder_cursor_for_sync_scope(stored, Some(0));
+
+        assert_eq!(updated.uidvalidity, Some(1234));
+        assert_eq!(updated.last_uid, Some(987));
+        assert_eq!(updated.sync_since, Some(0));
+        assert!(updated.has_sync_scope);
+        assert!(updated.scope_backfill_required);
+    }
+
+    #[test]
+    fn imap_empty_search_watermark_does_not_skip_a_later_uid() {
+        let high_water = completed_imap_history_high_water(None, Some(51), None);
+        assert_eq!(high_water, Some(50));
+        assert!(51 > high_water.unwrap());
+    }
+
+    #[test]
+    fn first_unscoped_imap_backfill_cannot_use_local_max_as_a_cursor() {
+        let cursor = prepare_imap_folder_cursor_for_sync_scope(ImapFolderCursor::default(), None);
+        assert!(cursor.scope_backfill_required);
+        assert_eq!(imap_incremental_cursor_uid(&cursor), None);
+    }
+
+    #[test]
+    fn imap_partial_backfill_and_modseq_write_keep_pending_scope_after_restart() {
+        let stored = ImapFolderCursor {
+            uidvalidity: Some(1234),
+            last_uid: Some(987),
+            sync_since: Some(86_400),
+            has_sync_scope: true,
+            ..Default::default()
+        };
+        let mut cursor = prepare_imap_folder_cursor_for_sync_scope(stored, Some(0));
+        mark_imap_backfill_complete(&mut cursor, None);
+        set_imap_cursor_modseq(&mut cursor, 4567);
+
+        let after_modseq_write = serialize_imap_folder_cursor(&cursor).unwrap();
+        let restarted = parse_imap_folder_cursor(Some(&after_modseq_write));
+        let restarted = prepare_imap_folder_cursor_for_sync_scope(restarted, Some(0));
+
+        assert!(restarted.scope_backfill_required);
+        assert_eq!(restarted.highest_modseq, Some(4567));
+        assert_eq!(imap_incremental_cursor_uid(&restarted), None);
+        assert_eq!(restarted.last_uid, Some(987));
+    }
+
+    #[test]
+    fn imap_high_water_never_regresses_to_a_smaller_local_max() {
+        assert_eq!(
+            completed_imap_history_high_water(Some(700), Some(501), Some(600)),
+            Some(700)
+        );
     }
 
     #[test]
@@ -2621,6 +2853,7 @@ mod tests {
             uidvalidity: Some(1234),
             last_uid: Some(987),
             highest_modseq: Some(4567),
+            ..Default::default()
         };
 
         let prepared = prepare_imap_folder_cursor_for_status(stored, Some(9999), Some(7000));
@@ -2636,6 +2869,7 @@ mod tests {
             uidvalidity: Some(1234),
             last_uid: Some(987),
             highest_modseq: Some(4567),
+            ..Default::default()
         };
 
         let prepared = prepare_imap_folder_cursor_for_status(stored, Some(1234), Some(7000));
@@ -2720,6 +2954,7 @@ mod tests {
                 uidvalidity: Some(100),
                 last_uid: Some(42),
                 highest_modseq: Some(900),
+                ..Default::default()
             },
             Some(200),
             Some(1000),
@@ -2733,8 +2968,8 @@ mod tests {
             .unwrap());
     }
 
-    #[test]
-    fn imap_uidvalidity_backfill_failure_keeps_the_previous_cursor() {
+    #[tokio::test]
+    async fn imap_uidvalidity_backfill_failure_keeps_the_previous_cursor() {
         let store = test_store_with_message("cursor-message");
         let folder = store
             .list_folders("account-1")
@@ -2746,6 +2981,7 @@ mod tests {
             uidvalidity: Some(100),
             last_uid: Some(42),
             highest_modseq: Some(900),
+            ..Default::default()
         };
         let previous_state = serialize_imap_folder_cursor(&previous).unwrap();
         store
@@ -2783,10 +3019,12 @@ mod tests {
             uidvalidity: Some(200),
             last_uid: None,
             highest_modseq: None,
+            ..Default::default()
         };
 
         worker
-            .persist_imap_folder_cursor_after_sync(&folder, current_generation)
+            .persist_imap_folder_cursor_after_sync(&folder, current_generation, None)
+            .await
             .unwrap();
 
         assert_eq!(
@@ -3113,6 +3351,62 @@ mod tests {
             history_page_ranges(450, 200),
             vec![(251, 450), (51, 250), (1, 50)]
         );
+    }
+
+    #[test]
+    fn bounded_uidvalidity_recovery_selects_complete_snapshot_and_retains_local_relations() {
+        let store = test_store_with_message("uidvalidity-stable");
+        let mut old = store.get_message("uidvalidity-stable").unwrap().unwrap();
+        old.remote_id = "42".to_string();
+        old.message_id_header = Some("<stable@example.com>".to_string());
+        old.date = now_timestamp() - 365 * 86_400;
+        store
+            .replace_message_with_attachments(&old, &["folder-1".to_string()], &[])
+            .unwrap();
+        store.add_label(&old.id, "Keep").unwrap();
+        store
+            .update_sync_state("account-1", |state| {
+                state.sync_since = Some(now_timestamp() - 30 * 86_400);
+            })
+            .unwrap();
+
+        let (ranges, uid_next) = imap_uidvalidity_snapshot_plan(2, Some(100));
+        let selected_uids = ranges
+            .into_iter()
+            .flat_map(|(start, end)| start..=end)
+            .collect::<Vec<_>>();
+        assert_eq!(selected_uids, vec![1, 2]);
+        assert_eq!(uid_next, Some(100));
+
+        let snapshot = selected_uids
+            .into_iter()
+            .map(|uid| {
+                let mut fresh = old.clone();
+                fresh.id = new_id();
+                fresh.remote_id = uid.to_string();
+                fresh.message_id_header = Some(if uid == 1 {
+                    "<stable@example.com>".to_string()
+                } else {
+                    "<new@example.com>".to_string()
+                });
+                fresh.subject = format!("replacement {uid}");
+                pebble_store::messages::ImapFolderSnapshotMessage {
+                    message: fresh,
+                    attachments: Vec::new(),
+                }
+            })
+            .collect();
+        store
+            .reconcile_imap_folder_uidvalidity("account-1", "folder-1", snapshot)
+            .unwrap();
+
+        let retained = store.get_message(&old.id).unwrap().unwrap();
+        assert_eq!(retained.remote_id, "1");
+        assert_eq!(
+            store.get_message_folder_ids(&old.id).unwrap(),
+            vec!["folder-1".to_string()]
+        );
+        assert_eq!(store.get_message_labels(&old.id).unwrap().len(), 1);
     }
 
     #[test]

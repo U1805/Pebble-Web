@@ -792,6 +792,38 @@ impl Store {
         })
     }
 
+    /// Change mailbox membership and its mailbox-local UID atomically.
+    pub fn move_message_to_folder_with_remote_id(
+        &self,
+        message_id: &str,
+        target_folder_id: &str,
+        new_remote_id: &str,
+    ) -> Result<()> {
+        self.with_write(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            tx.execute(
+                "DELETE FROM message_folders WHERE message_id = ?1",
+                params![message_id],
+            )?;
+            let changed = tx.execute(
+                "UPDATE messages SET remote_id = ?1, is_deleted = 0, deleted_at = NULL,
+                 updated_at = ?2 WHERE id = ?3",
+                params![new_remote_id, pebble_core::now_timestamp(), message_id],
+            )?;
+            if changed == 0 {
+                return Err(PebbleError::Internal(format!(
+                    "Message not found for remote_id update: {message_id}"
+                )));
+            }
+            tx.execute(
+                "INSERT INTO message_folders (message_id, folder_id) VALUES (?1, ?2)",
+                params![message_id, target_folder_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
     pub fn update_remote_id(&self, message_id: &str, new_remote_id: &str) -> Result<()> {
         self.with_write(|conn| {
             let now = pebble_core::now_timestamp();
@@ -1362,6 +1394,21 @@ impl Store {
         })
     }
 
+    pub fn list_cached_remote_ids_by_account(&self, account_id: &str) -> Result<Vec<String>> {
+        self.with_read(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT remote_id FROM messages
+                 WHERE account_id = ?1 AND is_deleted = 0 AND remote_id != ''",
+            )?;
+            let rows = stmt.query_map(params![account_id], |row| row.get::<_, String>(0))?;
+            let mut remote_ids = Vec::new();
+            for row in rows {
+                remote_ids.push(row?);
+            }
+            Ok(remote_ids)
+        })
+    }
+
     /// Get the folder IDs that contain a given message.
     pub fn get_message_folder_ids(&self, message_id: &str) -> Result<Vec<String>> {
         self.with_read(|conn| {
@@ -1513,7 +1560,7 @@ impl Store {
     pub fn list_messages_by_thread(&self, thread_id: &str) -> Result<Vec<Message>> {
         self.with_read(|conn| {
             let sql = format!(
-                "SELECT {} FROM messages WHERE thread_id = ?1 AND is_deleted = 0 ORDER BY date ASC",
+                "SELECT {} FROM messages WHERE (thread_id = ?1 OR (thread_id IS NULL AND id = ?1)) AND is_deleted = 0 ORDER BY date ASC",
                 MSG_SELECT
             );
             let mut stmt = conn.prepare(&sql)?;
@@ -1545,17 +1592,16 @@ impl Store {
                         SELECT thread_id,
                                GROUP_CONCAT(from_address, '||') AS participants
                         FROM (
-                            SELECT DISTINCT m3.thread_id, m3.from_address
+                            SELECT DISTINCT COALESCE(m3.thread_id, m3.id) AS thread_id, m3.from_address
                             FROM messages m3
                             JOIN message_folders mf3 ON m3.id = mf3.message_id
                             WHERE mf3.folder_id = ?1
                               AND m3.is_deleted = 0
-                              AND m3.thread_id IS NOT NULL
                         )
                         GROUP BY thread_id
                      )
                      SELECT
-                        m.thread_id,
+                        COALESCE(m.thread_id, m.id),
                         MAX(m.subject) as subject,
                         MAX(CASE WHEN m.date = max_date.md THEN m.snippet ELSE '' END) as snippet,
                         MAX(m.date) as last_date,
@@ -1567,17 +1613,16 @@ impl Store {
                      FROM messages m
                      JOIN message_folders mf ON m.id = mf.message_id
                      JOIN (
-                        SELECT m2.thread_id, MAX(m2.date) as md
+                        SELECT COALESCE(m2.thread_id, m2.id) AS thread_id, MAX(m2.date) as md
                         FROM messages m2
                         JOIN message_folders mf2 ON m2.id = mf2.message_id
                         WHERE mf2.folder_id = ?1
                           AND m2.is_deleted = 0
-                          AND m2.thread_id IS NOT NULL
-                        GROUP BY m2.thread_id
-                     ) max_date ON m.thread_id = max_date.thread_id
-                     LEFT JOIN thread_participants tp ON m.thread_id = tp.thread_id
-                     WHERE mf.folder_id = ?1 AND m.is_deleted = 0 AND m.thread_id IS NOT NULL
-                     GROUP BY m.thread_id
+                        GROUP BY COALESCE(m2.thread_id, m2.id)
+                     ) max_date ON COALESCE(m.thread_id, m.id) = max_date.thread_id
+                     LEFT JOIN thread_participants tp ON COALESCE(m.thread_id, m.id) = tp.thread_id
+                     WHERE mf.folder_id = ?1 AND m.is_deleted = 0
+                     GROUP BY COALESCE(m.thread_id, m.id)
                      ORDER BY last_date DESC
                      LIMIT ?2 OFFSET ?3",
             )?;
@@ -1635,7 +1680,7 @@ impl Store {
                 "WITH selected_messages AS (
                         SELECT DISTINCT
                                m.id,
-                               m.thread_id,
+                               COALESCE(m.thread_id, m.id) AS thread_id,
                                m.subject,
                                m.snippet,
                                m.date,
@@ -1647,7 +1692,6 @@ impl Store {
                         JOIN message_folders mf ON m.id = mf.message_id
                         WHERE mf.folder_id IN ({})
                           AND m.is_deleted = 0
-                          AND m.thread_id IS NOT NULL
                      ),
                      thread_participants AS (
                         SELECT thread_id,
@@ -1933,6 +1977,43 @@ mod remote_id_scope_tests {
     }
 
     #[test]
+    fn cached_remote_ids_include_folderless_messages_and_are_account_scoped() {
+        let store = Store::open_in_memory().unwrap();
+        let mut account = make_account();
+        account.provider = ProviderType::Gmail;
+        let mut other_account = make_account();
+        other_account.provider = ProviderType::Gmail;
+        store.insert_account(&account).unwrap();
+        store.insert_account(&other_account).unwrap();
+        let inbox = make_folder(&account.id, "INBOX", FolderRole::Inbox, 0);
+        store.insert_folder(&inbox).unwrap();
+
+        let folderless = make_message(&account.id, "folderless");
+        let in_folder = make_message(&account.id, "in-folder");
+        let mut deleted = make_message(&account.id, "deleted");
+        deleted.is_deleted = true;
+        let empty_remote_id = make_message(&account.id, "");
+        let other_account_message = make_message(&other_account.id, "other-account");
+
+        store.insert_message(&folderless, &[]).unwrap();
+        store
+            .insert_message(&in_folder, std::slice::from_ref(&inbox.id))
+            .unwrap();
+        store.insert_message(&deleted, &[]).unwrap();
+        store.insert_message(&empty_remote_id, &[]).unwrap();
+        store.insert_message(&other_account_message, &[]).unwrap();
+
+        let mut remote_ids = store
+            .list_cached_remote_ids_by_account(&account.id)
+            .unwrap();
+        remote_ids.sort();
+        assert_eq!(
+            remote_ids,
+            vec!["folderless".to_string(), "in-folder".to_string()]
+        );
+    }
+
+    #[test]
     fn numeric_imap_uids_can_repeat_in_different_folders() {
         let store = Store::open_in_memory().unwrap();
         let account = make_account();
@@ -1961,6 +2042,73 @@ mod remote_id_scope_tests {
         assert_eq!(inbox_state.len(), 1);
         assert_eq!(sent_state.len(), 1);
         assert_ne!(inbox_state[0].0, sent_state[0].0);
+    }
+
+    #[test]
+    fn move_records_destination_uid_without_source_folder_collision() {
+        let store = Store::open_in_memory().unwrap();
+        let account = make_account();
+        let inbox = make_folder(&account.id, "INBOX", FolderRole::Inbox, 0);
+        let archive = make_folder(&account.id, "Archive", FolderRole::Archive, 1);
+        let moved = make_message(&account.id, "5");
+        let neighbor = make_message(&account.id, "2");
+        store.insert_account(&account).unwrap();
+        store.insert_folder(&inbox).unwrap();
+        store.insert_folder(&archive).unwrap();
+        store
+            .insert_message(&moved, std::slice::from_ref(&inbox.id))
+            .unwrap();
+        store
+            .insert_message(&neighbor, std::slice::from_ref(&inbox.id))
+            .unwrap();
+
+        assert!(store.update_remote_id(&moved.id, "2").is_err());
+        store
+            .move_message_to_folder_with_remote_id(&moved.id, &archive.id, "2")
+            .unwrap();
+        assert_eq!(
+            store.get_message(&moved.id).unwrap().unwrap().remote_id,
+            "2"
+        );
+        assert_eq!(
+            store.get_message_folder_ids(&moved.id).unwrap(),
+            vec![archive.id]
+        );
+        assert_eq!(
+            store.get_message(&neighbor.id).unwrap().unwrap().remote_id,
+            "2"
+        );
+    }
+
+    #[test]
+    fn move_with_duplicate_destination_uid_rolls_back() {
+        let store = Store::open_in_memory().unwrap();
+        let account = make_account();
+        let inbox = make_folder(&account.id, "INBOX", FolderRole::Inbox, 0);
+        let archive = make_folder(&account.id, "Archive", FolderRole::Archive, 1);
+        let moved = make_message(&account.id, "5");
+        let neighbor = make_message(&account.id, "2");
+        store.insert_account(&account).unwrap();
+        store.insert_folder(&inbox).unwrap();
+        store.insert_folder(&archive).unwrap();
+        store
+            .insert_message(&moved, std::slice::from_ref(&inbox.id))
+            .unwrap();
+        store
+            .insert_message(&neighbor, std::slice::from_ref(&archive.id))
+            .unwrap();
+
+        assert!(store
+            .move_message_to_folder_with_remote_id(&moved.id, &archive.id, "2")
+            .is_err());
+        assert_eq!(
+            store.get_message(&moved.id).unwrap().unwrap().remote_id,
+            "5"
+        );
+        assert_eq!(
+            store.get_message_folder_ids(&moved.id).unwrap(),
+            vec![inbox.id]
+        );
     }
 
     #[test]
@@ -2704,6 +2852,54 @@ mod tombstone_tests {
 mod thread_listing_tests {
     use crate::Store;
     use pebble_core::*;
+
+    #[test]
+    fn local_drafts_without_thread_ids_are_independent_threads_in_single_and_multi_folder_views() {
+        let store = Store::open_in_memory().unwrap();
+        let (account, folder) = seed_account_and_folder(&store);
+        let (_, other_folder) = seed_account_and_folder(&store);
+        let mut first = make_msg(&account, "unused", "sender@example.com", 20);
+        first.thread_id = None;
+        first.remote_id.clear();
+        first.is_draft = true;
+        first.in_reply_to = Some("<parent@example.com>".into());
+        let mut second = first.clone();
+        second.id = new_id();
+        second.date = 10;
+        second.snippet = "Second draft".into();
+        store
+            .insert_message(&first, &[folder.clone(), other_folder.clone()])
+            .unwrap();
+        store
+            .insert_message(&second, std::slice::from_ref(&folder))
+            .unwrap();
+        let single = store.list_threads_by_folder(&folder, 50, 0).unwrap();
+        assert_eq!(single.len(), 2);
+        assert_eq!(single[0].thread_id, first.id);
+        assert_eq!(single[0].message_count, 1);
+        assert_eq!(single[1].thread_id, second.id);
+        let multi = store
+            .list_threads_by_folders(&[folder.clone(), other_folder], 50, 0)
+            .unwrap();
+        assert_eq!(multi.len(), 2);
+        assert_eq!(multi[0].message_count, 1);
+        let opened = store.list_messages_by_thread(&first.id).unwrap();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].in_reply_to, first.in_reply_to);
+        assert!(opened[0].thread_id.is_none());
+        assert_eq!(
+            store.list_threads_by_folder(&folder, 1, 1).unwrap()[0].thread_id,
+            second.id
+        );
+        store
+            .hard_delete_messages(std::slice::from_ref(&first.id))
+            .unwrap();
+        assert!(store.list_messages_by_thread(&first.id).unwrap().is_empty());
+        assert_eq!(
+            store.list_threads_by_folder(&folder, 50, 0).unwrap().len(),
+            1
+        );
+    }
 
     fn seed_account_and_folder(store: &Store) -> (String, String) {
         let now = now_timestamp();

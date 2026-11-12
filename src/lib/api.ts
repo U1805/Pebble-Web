@@ -134,8 +134,17 @@ export async function completeOAuthFlow(
   proxyHost?: string,
   proxyPort?: number,
   accountLabel?: string,
+  syncRangeDays?: number | null,
 ): Promise<Account> {
-  return invoke<Account>("complete_oauth_flow", { provider, email, displayName, proxyHost, proxyPort, accountLabel });
+  return invoke<Account>("complete_oauth_flow", { provider, email, displayName, proxyHost, proxyPort, accountLabel, syncRangeDays });
+}
+
+export async function getAccountSyncRange(accountId: string): Promise<number | null> {
+  return invoke<number | null>("get_account_sync_range", { accountId });
+}
+
+export async function updateAccountSyncRange(accountId: string, days: number | null, pollIntervalSecs: number): Promise<void> {
+  return invoke<void>("update_account_sync_range", { accountId, days, pollIntervalSecs });
 }
 
 export async function getOAuthAccountProxy(accountId: string): Promise<HttpProxyConfig | null> {
@@ -389,6 +398,10 @@ export async function dismissFailedPendingMailOps(
   return invoke<number>("dismiss_failed_pending_mail_ops", { accountId });
 }
 
+export async function retryFailedSend(opId: string): Promise<void> {
+  return invoke("retry_failed_send", { opId, confirmDuplicateRisk: true });
+}
+
 // ─── Trusted Senders API ────────────────────────────────────────────────────
 
 export async function listTrustedSenders(accountId: string): Promise<TrustedSender[]> {
@@ -441,6 +454,10 @@ export async function setRealtimePreference(mode: RealtimePreference): Promise<v
 
 export async function setNotificationsEnabled(enabled: boolean): Promise<void> {
   return invoke<void>("set_notifications_enabled", { enabled });
+}
+
+export async function setKeepRunningInBackground(enabled: boolean): Promise<void> {
+  return invoke<void>("set_keep_running_in_background", { enabled });
 }
 
 export async function getNotificationStatus(): Promise<NotificationStatus> {
@@ -766,6 +783,7 @@ export async function exportContactsVcard(): Promise<string> {
 // ─── Drafts API ──────────────────────────────────────────────────────────────
 
 export async function saveDraft(args: {
+  editorMode?: "rich" | "markdown" | "html";
   accountId: string;
   to: string[];
   cc: string[];
@@ -778,6 +796,7 @@ export async function saveDraft(args: {
   attachmentPaths?: string[];
 }): Promise<string> {
   return invoke("save_draft", {
+    editorMode: args.editorMode ?? null,
     accountId: args.accountId,
     to: args.to,
     cc: args.cc,
@@ -789,6 +808,12 @@ export async function saveDraft(args: {
     existingDraftId: args.existingDraftId ?? null,
     attachmentPaths: args.attachmentPaths ?? null,
   });
+}
+
+export async function getDraft(draftId: string): Promise<{
+  message: Message; attachments: Attachment[]; editor_mode: "rich" | "markdown" | "html";
+}> {
+  return invoke("get_draft", { draftId });
 }
 
 export async function deleteDraft(accountId: string, draftId: string): Promise<void> {

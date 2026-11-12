@@ -12,11 +12,29 @@ use tracing::{debug, warn};
 use super::compose::{self, LocalOutgoingState};
 use super::messages::{
     classify_remote_delete_result, connect_gmail, connect_imap, connect_outlook,
-    find_folder_by_role, find_message_folder, refresh_search_document, remove_search_documents,
+    find_folder_by_role, find_message_folder, imap_move_tracked, refresh_search_document,
+    remove_search_documents,
 };
 
 const WORKER_INTERVAL_SECS: u64 = 30;
 const WORKER_BATCH_LIMIT: i64 = 20;
+
+#[tauri::command]
+pub fn retry_failed_send(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    op_id: String,
+    confirm_duplicate_risk: bool,
+) -> Result<(), PebbleError> {
+    if !confirm_duplicate_risk {
+        return Err(PebbleError::Validation(
+            "Check Sent and confirm the risk of duplicate delivery before retrying".into(),
+        ));
+    }
+    state.store.retry_failed_send(&op_id)?;
+    emit_pending_ops_changed(Some(&app));
+    Ok(())
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PendingMailOpsSummaryResponse {
@@ -421,14 +439,15 @@ async fn replay_remote_archive(
                 target_folder_remote_id(state, message, payload, FolderRole::Archive)?;
             let uid = parse_uid(message)?;
             let imap = connect_imap(state, &message.account_id).await?;
-            let result = imap
-                .move_message_with_dedup(
-                    &source_remote_id,
-                    uid,
-                    &target_remote_id,
-                    message.message_id_header.as_deref(),
-                )
-                .await;
+            let result = imap_move_tracked(
+                state,
+                &imap,
+                message,
+                &source_remote_id,
+                uid,
+                &target_remote_id,
+            )
+            .await;
             let _ = imap.disconnect().await;
             result
         }
@@ -479,14 +498,15 @@ async fn replay_remote_restore(
                 target_folder_remote_id(state, message, payload, FolderRole::Inbox)?;
             let uid = parse_uid(message)?;
             let imap = connect_imap(state, &message.account_id).await?;
-            let result = imap
-                .move_message_with_dedup(
-                    &source_remote_id,
-                    uid,
-                    &target_remote_id,
-                    message.message_id_header.as_deref(),
-                )
-                .await;
+            let result = imap_move_tracked(
+                state,
+                &imap,
+                message,
+                &source_remote_id,
+                uid,
+                &target_remote_id,
+            )
+            .await;
             let _ = imap.disconnect().await;
             result
         }
@@ -598,14 +618,15 @@ async fn replay_remote_move_to_folder(
                 target_folder_remote_id(state, message, payload, FolderRole::Inbox)?;
             let uid = parse_uid(message)?;
             let imap = connect_imap(state, &message.account_id).await?;
-            let result = imap
-                .move_message_with_dedup(
-                    &source_remote_id,
-                    uid,
-                    &target_remote_id,
-                    message.message_id_header.as_deref(),
-                )
-                .await;
+            let result = imap_move_tracked(
+                state,
+                &imap,
+                message,
+                &source_remote_id,
+                uid,
+                &target_remote_id,
+            )
+            .await;
             let _ = imap.disconnect().await;
             result
         }

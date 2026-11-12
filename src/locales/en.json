@@ -1,4 +1,17 @@
 {
+  "syncRange": {
+    "label": "Sync range",
+    "all": "All mail",
+    "month": "Last month (30 days)",
+    "quarter": "Last 3 months (90 days)",
+    "year": "Last year (365 days)",
+    "custom": "Custom days",
+    "days": "Number of days",
+    "invalid": "Enter a whole number from 1 to 36500.",
+    "help": "Limits history downloaded from the server, starting at midnight UTC. New mail continues to sync; existing local mail is kept. To load earlier mail, choose a wider range or All mail and save.",
+    "pop3": "POP3 does not support server-side date filtering; all mail will be synced.",
+    "loadError": "Could not load the sync range. Close and reopen this dialog to retry."
+  },
   "common": {
     "loading": "Loading...",
     "noMessages": "No messages",
@@ -33,6 +46,7 @@
     "quit": "Quit Pebble"
   },
   "sidebar": {
+    "outbox": "Outbox",
     "inbox": "Inbox",
     "sent": "Sent",
     "drafts": "Drafts",
@@ -50,6 +64,8 @@
     "search": "Search",
     "mailFolders": "Mail folders",
     "tools": "Tools",
+    "overview": "Overview",
+    "noFolders": "No folders yet",
     "allAccounts": "All accounts"
   },
   "inbox": {
@@ -95,8 +111,12 @@
     "saveAsTemplate": "Save current",
     "noTemplates": "No templates saved",
     "templateName": "Template name",
-    "leaveTitle": "Discard draft?",
-    "leaveMessage": "You have unsaved changes. Are you sure you want to leave?",
+    "saveAndClose": "Save and close",
+    "discardFailed": "Could not remove the saved draft. Your draft is still open; please try again.",
+    "resumeDraft": "Resume draft",
+    "inlineDraftUnsupported": "This draft contains embedded images that the editor cannot preserve. It has not been opened for editing; the original draft is unchanged.",
+    "leaveTitle": "Leave draft?",
+    "leaveMessage": "Save this draft to continue later, or discard it.",
     "leaveCancel": "Keep editing",
     "leaveConfirm": "Discard",
     "toolbar": {
@@ -154,6 +174,11 @@
     "themeDarkDesc": "Easy on the eyes",
     "themeSystem": "System",
     "themeSystemDesc": "Follows your OS setting",
+    "sidebarStyle": "Sidebar style",
+    "sidebarStyleGrouped": "Grouped by account",
+    "sidebarStyleGroupedDesc": "Each account groups its system and custom folders and can be collapsed",
+    "sidebarStyleClassic": "Classic",
+    "sidebarStyleClassicDesc": "Account dropdown with a single folder list for all accounts",
     "backgroundImage": "Background image",
     "backgroundImageDesc": "Stored locally in Pebble's app data folder.",
     "noBackgroundImage": "No background image",
@@ -287,6 +312,8 @@
     "autoBackupFillFields": "Fill in WebDAV credentials above to enable auto-backup."
   },
   "pendingOps": {
+    "retrySend": "Retry send",
+    "retrySendWarning": "Check Sent first. The previous delivery may have succeeded; retrying could send a duplicate. Retry this message?",
     "title": "Remote Writes",
     "description": "Queued mail changes are retried in the background until the provider accepts them.",
     "accountFilter": "Account",
@@ -362,7 +389,8 @@
     "syncNow": "Sync now",
     "stopSync": "Stop sync",
     "keepRunningInBackground": "Keep running in background on close",
-    "exitOnClose": "Exit on close"
+    "keepRunningBackgroundEnabled": "Keep running in background on close: on",
+    "keepRunningBackgroundDisabled": "Keep running in background on close: off"
   },
   "attachments": {
     "title": "Attachments",
@@ -438,6 +466,7 @@
     "unarchiveSuccess": "Message moved to inbox",
     "unarchiveFailed": "Failed to unarchive",
     "deleteConfirm": "Move this message to trash?",
+    "deleteLocalDraftConfirm": "Permanently delete this local draft? This cannot be undone.",
     "deleteSuccess": "Message deleted",
     "deleteFailed": "Failed to delete message",
     "restoreSuccess": "Message restored to inbox",
@@ -506,6 +535,7 @@
     "securityPlain": "None",
     "proxyHost": "SOCKS5 Proxy",
     "proxyPort": "Port",
+    "proxyPortInvalid": "Port must be an integer between 1 and 65535.",
     "signInGoogle": "Sign in with Google",
     "signInOutlook": "Sign in with Outlook",
     "orManual": "or add account manually",
@@ -783,6 +813,7 @@
     "failed": "Batch operation failed",
     "deleteTitle": "Delete {{count}} messages?",
     "deleteConfirm": "This will move {{count}} message(s) to Trash. This action can be undone by restoring from Trash.",
+    "deleteWithLocalDraftsConfirm": "Local-only drafts in this selection will be permanently deleted and cannot be restored. Other messages will move to Trash.",
     "deleteButton": "Delete",
     "selectMessage": "Select message",
     "star": "Star",
@@ -792,5 +823,9 @@
     "body": "Message body",
     "to": "To:",
     "cc": "Cc:"
+  },
+  "participants": {
+    "more": "+{{count}} more",
+    "showLess": "Show less"
   }
 }
