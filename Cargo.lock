@@ -3894,9 +3894,11 @@ version = "0.1.0"
 dependencies = [
  "argon2",
  "axum",
+ "base64 0.22.1",
  "hex",
  "http-body-util",
  "jsonwebtoken",
+ "lol_html",
  "oauth2",
  "pebble-core",
  "pebble-crypto",

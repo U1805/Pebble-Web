@@ -28,7 +28,7 @@ This repository is a long-term Web fork of [QingJ01/Pebble](https://github.com/Q
 - **Official Web version:** [QingJ01/Pebble-Web](https://github.com/QingJ01/Pebble-Web), maintained by Pebble's original author, QingJ01.
 - **Direction of this repository:** Maintain an independent Web adaptation layer directly on top of the current Pebble codebase, minimizing the long-term cost of merging upstream updates.
 
-This project is not a reimplementation of Pebble, nor does it copy and maintain a separate set of core crates or a complete frontend.
+The project directly reuses Pebble's core crates and React frontend, with Web-specific implementations concentrated in the adaptation layer.
 
 For a complete overview of the Pebble desktop app, including screenshots and usage instructions, see the upstream [root README](../README.md) retained in this repository.
 
@@ -55,7 +55,7 @@ The current Web adaptation covers the primary personal email workflows, includin
 - Local backups, WebDAV, and diagnostic logs.
 - Browser notifications and real-time WebSocket events.
 
-Desktop concepts that do not exist in browsers—such as the system tray, launch at startup, native window controls, and setting the operating system's default email client—are not presented as successful business operations.
+The system tray, launch at startup, native window controls, and default email client settings are desktop features. Web reports their availability and operation results according to browser capabilities.
 
 For desktop/Web differences and their implementations, see the [compatibility notes](../src-web/COMPATIBILITY.md). For architecture boundaries, upstream synchronization, and validation, see the [development guide](../src-web/DEVELOPMENT.md).
 
@@ -84,7 +84,7 @@ The repository maintains two long-lived branches with distinct purposes:
 - `upstream`: follows `QingJ01/Pebble` through fast-forward updates.
 - `web`: contains all Web adaptations.
 
-Upstream updates are brought into `web` by merging `upstream`. When conflicts occur, the upstream business logic is retained by default and `src-web/` is adapted again; outdated business logic is not preserved merely to avoid conflicts.
+Upstream updates are brought into `web` by merging `upstream`. Resolve conflicts according to upstream business logic, then adapt `src-web/` to the updated contract.
 
 Each upstream synchronization should pay particular attention to:
 
@@ -97,8 +97,8 @@ Each upstream synchronization should pay particular attention to:
 
 Issues and pull requests related to Web adaptation, upstream compatibility, and regression testing are welcome. Please observe the following boundaries when making changes:
 
-- Check the current Pebble upstream implementation first; do not infer interfaces from old code.
-- Do not copy the core crates or the complete frontend.
+- Use the current Pebble upstream implementation as the reference for interfaces and behavior.
+- Reuse the shared core crates and React frontend directly.
 - Place Web-specific code in `src-web/` whenever possible.
 - Keep command parameters, return values, persistence side effects, and event semantics aligned with Tauri.
 - Keep each commit focused on one subject and add appropriate tests for behavioral changes.

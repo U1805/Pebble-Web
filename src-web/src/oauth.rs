@@ -200,6 +200,7 @@ fn token_response_to_pair(
 pub(crate) struct PendingOAuth {
     pub(crate) provider: String,
     pub(crate) account_label: Option<String>,
+    pub(crate) sync_range_days: Option<u32>,
     pub(crate) display_name: String,
     pub(crate) account_proxy: Option<HttpProxyConfig>,
     pub(crate) redirect_url: String,
@@ -217,6 +218,8 @@ struct StartOAuthArgs {
     display_name: String,
     #[serde(default)]
     account_label: Option<String>,
+    #[serde(default)]
+    sync_range_days: Option<u32>,
     #[serde(default)]
     proxy_host: Option<String>,
     #[serde(default)]
@@ -341,6 +344,7 @@ pub(crate) async fn oauth_callback_status(
 pub(crate) async fn start_oauth_flow(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
     let args: StartOAuthArgs = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid complete_oauth_flow args: {e}")))?;
+    pebble_store::accounts::validate_sync_range_days(args.sync_range_days)?;
     let provider = normalize_provider(&args.provider).map_err(ApiError::BadRequest)?;
     let redirect_url = oauth_redirect_url().map_err(ApiError::BadRequest)?;
     let config = oauth_config_for_provider(&provider).map_err(ApiError::BadRequest)?;
@@ -372,6 +376,7 @@ pub(crate) async fn start_oauth_flow(state: AppStateRef, args: Value) -> Result<
         PendingOAuth {
             provider,
             account_label: args.account_label,
+            sync_range_days: args.sync_range_days,
             display_name: args.display_name,
             account_proxy,
             redirect_url,
@@ -513,6 +518,7 @@ async fn persist_oauth_account(
         pebble_store::accounts::normalize_account_label(pending.account_label.as_deref())
             .map_err(|error| error.to_string())?;
     let account_proxy = pending.account_proxy.clone();
+    let sync_range_days = pending.sync_range_days;
     let oauth_tokens = OAuthTokens {
         access_token: tokens.access_token.clone(),
         refresh_token: tokens.refresh_token.clone(),
@@ -552,6 +558,9 @@ async fn persist_oauth_account(
             )?;
             store.update_sync_state(&account.id, |sync_state| {
                 sync_state.provider = Some(provider.clone());
+                sync_state.sync_range_days = sync_range_days;
+                sync_state.sync_since =
+                    pebble_store::accounts::sync_range_cutoff(sync_range_days, now);
             })?;
             Ok(())
         })();
@@ -989,6 +998,7 @@ mod tests {
             PendingOAuth {
                 provider: "gmail".to_string(),
                 account_label: None,
+                sync_range_days: None,
                 display_name: "OAuth Test".to_string(),
                 account_proxy: None,
                 redirect_url: redirect_url.to_string(),
@@ -999,6 +1009,32 @@ mod tests {
             },
         );
         state_key
+    }
+
+    #[tokio::test]
+    async fn oauth_account_persists_initial_sync_range() {
+        let fixture = test_state();
+        let state = &fixture.state;
+        let key = insert_pending_flow(state, now_timestamp()).await;
+        let mut pending = state.oauth_pending.lock().await.remove(&key).unwrap();
+        pending.sync_range_days = Some(90);
+        let tokens = TokenPair {
+            access_token: "controlled-access".into(),
+            refresh_token: Some("controlled-refresh".into()),
+            expires_at: None,
+            scopes: vec![],
+        };
+        let identity = pebble_core::OAuthMailboxIdentity {
+            subject: "controlled-subject".into(),
+            email: "controlled@example.test".into(),
+            display_name: None,
+        };
+        let account = persist_oauth_account(state, &pending, &tokens, identity)
+            .await
+            .unwrap();
+        let sync = state.store.get_sync_state(&account.id).unwrap().unwrap();
+        assert_eq!(sync.sync_range_days, Some(90));
+        assert_eq!(sync.sync_since.unwrap() % 86400, 0);
     }
 
     fn test_oauth_config() -> OAuthConfig {

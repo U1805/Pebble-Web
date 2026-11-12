@@ -8,6 +8,4 @@ pub(crate) mod batch_delete;
 pub(crate) mod drafts;
 pub(crate) mod folders;
 pub(crate) mod gmail_oauth;
-#[path = "issue026_imap_move.rs"]
-pub(crate) mod imap_move;
 pub(crate) mod outgoing;

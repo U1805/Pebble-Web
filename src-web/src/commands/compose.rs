@@ -41,11 +41,7 @@ pub(crate) fn ensure_local_outgoing_folder(
     state: LocalOutgoingState,
 ) -> Result<Folder, PebbleError> {
     if state == LocalOutgoingState::Sent {
-        if let Some(folder) = crate::patch::folders::find_preferred_folder_by_role(
-            store,
-            account_id,
-            FolderRole::Sent,
-        )? {
+        if let Some(folder) = store.find_folder_by_role(account_id, FolderRole::Sent)? {
             return Ok(folder);
         }
     }

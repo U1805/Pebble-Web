@@ -1,6 +1,6 @@
 import type { Plugin } from "vite";
 
-const SIDEBAR_SOURCE_SUFFIX = "/src/components/Sidebar.tsx";
+const SIDEBAR_SOURCE_SUFFIX = "/src/components/SidebarClassic.tsx";
 
 const UPSTREAM_EMPTY_ACCOUNT_FALLBACK = `    } else if (!allAccountsMode && foldersFetched && displayedFolders.length === 0 && activeAccountId && accounts.length > 1) {
       const idx = accounts.findIndex((a) => a.id === activeAccountId);

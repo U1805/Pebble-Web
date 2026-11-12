@@ -206,7 +206,7 @@ pub async fn batch_archive(
                                     if let Ok(src) =
                                         find_message_folder(&state, &msg.id, account_id)
                                     {
-                                        match crate::patch::imap_move::move_message_and_update_uid(
+                                        match crate::commands::messages::imap_move_tracked(
                                             imap,
                                             &state.store,
                                             msg,
@@ -335,9 +335,21 @@ pub async fn batch_delete(
     state: AppStateRef,
     message_ids: Vec<String>,
 ) -> std::result::Result<u32, PebbleError> {
-    let Some(groups) = prepare_batch(state.store.clone(), &message_ids).await? else {
+    let Some(mut groups) = prepare_batch(state.store.clone(), &message_ids).await? else {
         return Ok(0);
     };
+    let mut local_draft_count = 0;
+    for (_, messages) in groups.values_mut() {
+        let mut removed = std::collections::HashSet::new();
+        for message in messages.iter() {
+            if super::drafts::delete_local_only_draft(&state, message)? {
+                removed.insert(message.id.clone());
+                local_draft_count += 1;
+            }
+        }
+        messages.retain(|message| !removed.contains(&message.id));
+    }
+    groups.retain(|_, (_, messages)| !messages.is_empty());
     let messages: Vec<Message> = groups
         .values()
         .flat_map(|(_, messages)| messages.iter().cloned())
@@ -437,7 +449,7 @@ pub async fn batch_delete(
                                         find_message_folder(&state, &msg.id, account_id)
                                     {
                                         if src.id != trash_folder.id {
-                                            match crate::patch::imap_move::move_message_and_update_uid(
+                                            match crate::commands::messages::imap_move_tracked(
                                                 imap,
                                                 &state.store,
                                                 msg,
@@ -534,7 +546,7 @@ pub async fn batch_delete(
         batch_local_commit_ids(&message_ids, &deleted_ids, &queued_for_local_commit_ids);
 
     let finalized = delete_plan.finalize(&state.store, &ids_to_delete)?;
-    let success_count = ids_to_delete.len() as u32;
+    let success_count = ids_to_delete.len() as u32 + local_draft_count;
 
     refresh_search_documents(&state, &finalized.visible_ids)?;
 

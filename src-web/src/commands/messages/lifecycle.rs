@@ -192,7 +192,7 @@ pub async fn archive_message(
                     })?;
                     match connect_imap(&state, &msg.account_id).await {
                         Ok(imap) => {
-                            let result = crate::patch::imap_move::move_message_and_update_uid(
+                            let result = crate::commands::messages::imap_move_tracked(
                                 &imap,
                                 &state.store,
                                 &msg,
@@ -372,7 +372,7 @@ pub async fn archive_message(
                         })?;
                         match connect_imap(&state, &msg.account_id).await {
                             Ok(imap) => {
-                                let result = crate::patch::imap_move::move_message_and_update_uid(
+                                let result = crate::commands::messages::imap_move_tracked(
                                     &imap,
                                     &state.store,
                                     &msg,
@@ -510,6 +510,9 @@ pub async fn delete_message(
     message_id: String,
 ) -> std::result::Result<(), PebbleError> {
     let (msg, provider_type) = resolve_message_context(&state, &message_id)?;
+    if crate::commands::drafts::delete_local_only_draft(&state, &msg)? {
+        return Ok(());
+    }
 
     let source_folder = find_message_folder(&state, &message_id, &msg.account_id)?;
     let trash_folder = find_folder_by_role(&state, &msg.account_id, FolderRole::Trash).ok();
@@ -681,7 +684,7 @@ pub async fn delete_message(
                     Ok(imap) => {
                         let result = if !is_permanent && can_move_to_remote_trash {
                             let trash = trash_folder.as_ref().expect("checked above");
-                            crate::patch::imap_move::move_message_and_update_uid(
+                            crate::commands::messages::imap_move_tracked(
                                 &imap,
                                 &state.store,
                                 &msg,
@@ -909,7 +912,7 @@ pub async fn restore_message(
                 let _uid = parse_imap_uid(&msg.remote_id)?;
                 match connect_imap(&state, &msg.account_id).await {
                     Ok(imap) => {
-                        let result = crate::patch::imap_move::move_message_and_update_uid(
+                        let result = crate::commands::messages::imap_move_tracked(
                             &imap,
                             &state.store,
                             &msg,
@@ -1060,7 +1063,7 @@ pub async fn move_to_folder(
             } else if let Ok(uid) = msg.remote_id.parse::<u32>() {
                 match connect_imap(&state, &msg.account_id).await {
                     Ok(imap) => {
-                        let result = crate::patch::imap_move::move_message_and_update_uid(
+                        let result = crate::commands::messages::imap_move_tracked(
                             &imap,
                             &state.store,
                             &msg,

@@ -5,7 +5,7 @@ import { useUIStore } from "@/stores/ui.store";
 
 type DesktopPreferenceCommand =
   | "set_start_hidden_to_tray"
-  | "set_keep_running_in_background";
+  | "set_web_keep_running_in_background";
 
 function updateDesktopPreference(command: DesktopPreferenceCommand, enabled: boolean): void {
   void invoke(command, { enabled }).catch(() => {
@@ -27,6 +27,6 @@ export function initializeWebDesktopPreferences(): void {
     setStartHiddenToTray: (enabled) =>
       updateDesktopPreference("set_start_hidden_to_tray", enabled),
     setKeepRunningInBackground: (enabled) =>
-      updateDesktopPreference("set_keep_running_in_background", enabled),
+      updateDesktopPreference("set_web_keep_running_in_background", enabled),
   });
 }

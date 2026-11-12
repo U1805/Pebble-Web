@@ -60,7 +60,8 @@ pub async fn update_message_flags(
                     let folders = store.list_folders(&msg.account_id)?;
                     let folder = folder_ids
                         .iter()
-                        .find_map(|fid| folders.iter().find(|f| &f.id == fid))
+                        .filter_map(|fid| folders.iter().find(|f| &f.id == fid))
+                        .find(|f| !f.remote_id.starts_with("__local_"))
                         .cloned();
 
                     // Missing config here means the account has no IMAP writeback

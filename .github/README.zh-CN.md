@@ -28,7 +28,7 @@
 - **官方网页版**：[QingJ01/Pebble-Web](https://github.com/QingJ01/Pebble-Web)。它由 Pebble 原作者 QingJ01 维护。
 - **本仓库的方向**：直接在当前 Pebble 代码之上维护独立 Web 适配层，尽可能降低长期合并上游更新的成本。
 
-本项目不是 Pebble 的重新实现，也不会复制并长期维护另一套核心 crate 或完整前端。
+核心 crates 和 React 前端直接复用 Pebble，Web 专用实现集中在适配层。
 
 如果你需要 Pebble 桌面版的完整介绍、截图和使用说明，请阅读保留自上游的[根目录 README](../README.md)。
 
@@ -55,7 +55,7 @@
 - 本地备份、WebDAV 和诊断日志。
 - 浏览器通知与实时 WebSocket 事件。
 
-浏览器中不存在的桌面概念不会伪装成业务成功，例如系统托盘、开机启动、原生窗口控制和设置系统默认邮件客户端。
+系统托盘、开机启动、原生窗口控制和默认邮件客户端设置属于桌面功能；Web 按浏览器能力提供明确的可用状态和操作反馈。
 
 更精确的桌面/Web 差异及实现见[兼容性台账](../src-web/COMPATIBILITY.md)。架构边界、上游同步和验证方法见[开发与维护指南](../src-web/DEVELOPMENT.md)。
 
@@ -84,7 +84,7 @@ docker-compose up -d
 - `upstream`：以 fast-forward 方式跟随 `QingJ01/Pebble`。
 - `web`：包含全部 Web 适配。
 
-同步时将 `upstream` 合并到 `web`。发生冲突时默认保留上游业务逻辑，然后重新适配 `src-web/`；不通过保留旧业务代码来规避冲突。
+同步时将 `upstream` 合并到 `web`。发生冲突时以上游业务逻辑为准，再按新契约调整 `src-web/`。
 
 每次上游同步应重点核对：
 
@@ -97,8 +97,8 @@ docker-compose up -d
 
 欢迎针对 Web 适配、上游兼容和回归测试提交 issue 或 pull request。修改时请遵守以下边界：
 
-- 先检查当前 Pebble 上游实现，不根据旧代码猜测接口。
-- 不复制核心 crate，不复制完整前端。
+- 以当前 Pebble 上游实现为接口和行为依据。
+- 直接复用共享核心 crate 和 React 前端。
 - Web 专用代码优先放入 `src-web/`。
 - 命令参数、返回值、持久化副作用和事件语义与 Tauri 对齐。
 - 保持提交主题单一，并为行为变化补充相应测试。

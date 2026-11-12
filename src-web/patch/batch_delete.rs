@@ -4,8 +4,6 @@ use pebble_core::{Folder, FolderRole, Message, PebbleError};
 use pebble_store::Store;
 use serde_json::{json, Value};
 
-use super::folders::find_preferred_folder_by_role;
-
 #[derive(Clone, Debug)]
 enum DeleteDisposition {
     MoveToTrash {
@@ -44,8 +42,7 @@ impl BatchDeletePlan {
             let source = folder_ids
                 .iter()
                 .find_map(|id| folders.iter().find(|folder| &folder.id == id));
-            let trash =
-                find_preferred_folder_by_role(store, &message.account_id, FolderRole::Trash)?;
+            let trash = store.find_folder_by_role(&message.account_id, FolderRole::Trash)?;
             dispositions.insert(message.id.clone(), disposition_for(source, trash.as_ref()));
         }
 
@@ -135,7 +132,8 @@ pub(crate) fn finalize_pending_trash(
 ) -> Result<(), PebbleError> {
     let trash_folder_id = match trash_folder_id {
         Some(folder_id) => Some(folder_id),
-        None => find_preferred_folder_by_role(store, account_id, FolderRole::Trash)?
+        None => store
+            .find_folder_by_role(account_id, FolderRole::Trash)?
             .map(|folder| folder.id),
     };
 

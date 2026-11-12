@@ -24,7 +24,7 @@ cargo build --locked -p pebble-web
 cargo run --locked -p pebble-web
 ```
 
-Web 服务从进程环境读取配置，不会自动加载 `.env` 文件。上面运行的是构建后的静态前端；修改前端后重新执行 Web 构建并刷新页面。当前根目录 `pnpm dev` 启动的是 Tauri，默认 Vite 开发配置也没有 Web API 代理；不要把它们当作 Web 开发服务。
+Web 服务从进程环境读取配置；使用 `.env` 文件时，启动前将所需变量导入进程环境。上面运行的是构建后的静态前端，修改前端后重新执行 Web 构建并刷新页面。根目录 `pnpm dev` 用于 Tauri 开发；Web 本地运行使用上述显式构建与 `cargo run` 流程。
 
 ## 服务配置
 
@@ -39,7 +39,7 @@ Web 服务从进程环境读取配置，不会自动加载 `.env` 文件。上�
 | `PEBBLE_ENCRYPTION_KEY` | 可选，64 个十六进制字符；未设置时读取或创建数据目录中的 `encryption.key` |
 | `PEBBLE_OAUTH_REDIRECT_URL` | 使用 OAuth 时配置为浏览器可访问的 `/api/v1/oauth/callback` 完整 URL |
 
-Gmail/Outlook 的 OAuth 客户端配置见 [.env.example](.env.example)。Gmail Web 部署使用 **Web application** 类型的 OAuth 客户端，回调 URI 必须与部署配置完全匹配；不要直接套用根 README 的桌面 OAuth 配置。
+Gmail/Outlook 的 OAuth 客户端配置见 [.env.example](.env.example)。Gmail Web 部署使用 **Web application** 类型的 OAuth 客户端，回调 URI 必须与部署配置完全匹配。
 
 ## 目录
 

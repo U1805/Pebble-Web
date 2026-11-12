@@ -1,10 +1,94 @@
-use pebble_core::{Message, PrivacyMode, RenderedHtml, TrustType};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use pebble_core::{Message, PebbleError, PrivacyMode, RenderedHtml, TrustType};
 use pebble_privacy::PrivacyGuard;
+use pebble_store::Store;
 use serde_json::Value;
+use std::{collections::HashMap, path::Path};
 
 use crate::blocking::run_blocking;
 use crate::error::ApiError;
 use crate::state::AppStateRef;
+
+const MAX_INLINE_EXPANSION_BYTES: usize = 20 * 1024 * 1024;
+
+fn resolve_inline_images(
+    store: &Store,
+    root: &Path,
+    message_id: &str,
+    rendered: &mut RenderedHtml,
+) -> Result<(), PebbleError> {
+    if !rendered.html.to_ascii_lowercase().contains("cid:") {
+        return Ok(());
+    }
+    let Ok(root) = root.canonicalize() else {
+        return Ok(());
+    };
+    let mut images = HashMap::new();
+    let mut total_size = 0;
+    for attachment in store.list_attachments_by_message(message_id)? {
+        let Some(cid) = attachment.content_id else {
+            continue;
+        };
+        let mime = attachment.mime_type.to_ascii_lowercase();
+        if !matches!(
+            mime.as_str(),
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
+        ) {
+            continue;
+        }
+        let Some(path) = attachment.local_path else {
+            continue;
+        };
+        let Ok(path) = Path::new(&path).canonicalize() else {
+            continue;
+        };
+        if !path.starts_with(&root) {
+            continue;
+        }
+        let Ok(metadata) = path.metadata() else {
+            continue;
+        };
+        if metadata.len() > 10 * 1024 * 1024 || total_size + metadata.len() > 20 * 1024 * 1024 {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        total_size += bytes.len() as u64;
+        images.insert(
+            cid.trim().trim_matches(['<', '>']).to_string(),
+            format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+        );
+    }
+    let mut expanded_bytes = 0;
+    rendered.html = lol_html::rewrite_str(
+        &rendered.html,
+        lol_html::RewriteStrSettings {
+            element_content_handlers: vec![lol_html::element!("img[src]", |element| {
+                if let Some(src) = element.get_attribute("src") {
+                    if src
+                        .get(..4)
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cid:"))
+                    {
+                        let cid = src[4..].trim().trim_matches(['<', '>']);
+                        if let Some(data) = images.get(cid).filter(|data| {
+                            data.len() <= MAX_INLINE_EXPANSION_BYTES - expanded_bytes
+                        }) {
+                            element.set_attribute("src", data)?;
+                            expanded_bytes += data.len();
+                        } else {
+                            element.remove_attribute("src");
+                        }
+                    }
+                }
+                Ok(())
+            })],
+            ..Default::default()
+        },
+    )
+    .map_err(|error| PebbleError::Internal(format!("Inline image rendering failed: {error}")))?;
+    Ok(())
+}
 
 /// 渲染消息 HTML（隐私模式清洗）。与桌面端一致：信任列表中的发件人可降为 LoadOnce。
 pub async fn get_rendered_html(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
@@ -15,6 +99,7 @@ pub async fn get_rendered_html(state: AppStateRef, args: Value) -> Result<Value,
     }
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid get_rendered_html args: {e}")))?;
+    let attachments_dir = state.attachments_dir.clone();
     let store = state.store.clone();
     let rendered = run_blocking(move || {
         let message = store.get_message(&args.message_id)?.ok_or_else(|| {
@@ -22,7 +107,10 @@ pub async fn get_rendered_html(state: AppStateRef, args: Value) -> Result<Value,
         })?;
         let effective_mode = resolve_privacy_mode(&store, &message, args.privacy_mode)?;
         let guard = PrivacyGuard::new();
-        Ok(guard.render_message_html(&message.body_html_raw, &message.body_text, &effective_mode))
+        let mut rendered =
+            guard.render_message_html(&message.body_html_raw, &message.body_text, &effective_mode);
+        resolve_inline_images(&store, &attachments_dir, &args.message_id, &mut rendered)?;
+        Ok(rendered)
     })
     .await?;
     serde_json::to_value(rendered).map_err(ApiError::from_serialize)
@@ -36,6 +124,7 @@ pub async fn get_message_with_html(state: AppStateRef, args: Value) -> Result<Va
     }
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid get_message_with_html args: {e}")))?;
+    let attachments_dir = state.attachments_dir.clone();
     let store = state.store.clone();
     let result = run_blocking(move || {
         let Some(message) = store.get_message(&args.message_id)? else {
@@ -43,8 +132,9 @@ pub async fn get_message_with_html(state: AppStateRef, args: Value) -> Result<Va
         };
         let effective_mode = resolve_privacy_mode(&store, &message, args.privacy_mode)?;
         let guard = PrivacyGuard::new();
-        let rendered =
+        let mut rendered =
             guard.render_message_html(&message.body_html_raw, &message.body_text, &effective_mode);
+        resolve_inline_images(&store, &attachments_dir, &args.message_id, &mut rendered)?;
         Ok(Some((message, rendered)))
     })
     .await?;
@@ -94,3 +184,6 @@ fn resolve_privacy_mode(
         PrivacyMode::Off => Ok(PrivacyMode::Off),
     }
 }
+
+#[cfg(test)]
+mod tests;

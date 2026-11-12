@@ -20,6 +20,82 @@ use pebble_crypto::CryptoService;
 use pebble_mail::{GmailProvider, ImapConfig, ImapProvider, OutlookProvider, Pop3Config};
 use pebble_store::Store;
 
+pub(crate) async fn imap_move_tracked(
+    imap: &ImapProvider,
+    store: &Store,
+    message: &Message,
+    source_mailbox: &str,
+    target_mailbox: &str,
+) -> Result<(), PebbleError> {
+    let uid = message
+        .remote_id
+        .parse::<u32>()
+        .map_err(|error| PebbleError::Internal(format!("Invalid IMAP UID: {error}")))?;
+    let header = message
+        .message_id_header
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let target_uid = if let Some(header) = header {
+        if let Some(source_uid) = imap.find_uid_by_message_id(source_mailbox, header).await? {
+            imap.move_message_with_dedup(source_mailbox, source_uid, target_mailbox, Some(header))
+                .await?;
+            if source_uid != uid {
+                tracing::debug!("Resolved changed IMAP UID for {}", message.id);
+            }
+        }
+        // Also handles a retry after MOVE succeeded but local persistence failed.
+        imap.find_uid_by_message_id(target_mailbox, header)
+            .await?
+            .ok_or_else(|| {
+                PebbleError::Sync("Moved IMAP message was not found in the destination".into())
+            })?
+    } else {
+        let (_, source_raw) = imap
+            .fetch_messages_by_uids(source_mailbox, &[uid])
+            .await?
+            .pop()
+            .ok_or_else(|| PebbleError::Sync("Source IMAP message not found".into()))?;
+        let before: std::collections::HashSet<_> = imap
+            .fetch_all_uids(target_mailbox)
+            .await?
+            .into_iter()
+            .collect();
+        imap.move_message(source_mailbox, uid, target_mailbox)
+            .await?;
+        let added: Vec<_> = imap
+            .fetch_all_uids(target_mailbox)
+            .await?
+            .into_iter()
+            .filter(|uid| !before.contains(uid))
+            .collect();
+        let matching: Vec<_> = imap
+            .fetch_messages_by_uids(target_mailbox, &added)
+            .await?
+            .into_iter()
+            .filter(|(_, raw)| raw == &source_raw)
+            .map(|(uid, _)| uid)
+            .collect();
+        match matching.as_slice() {
+            [uid] => *uid,
+            _ => {
+                return Err(PebbleError::Sync(
+                    "Cannot uniquely resolve moved IMAP message".into(),
+                ))
+            }
+        }
+    };
+    let target_folder = store
+        .list_folders(&message.account_id)?
+        .into_iter()
+        .find(|folder| folder.remote_id == target_mailbox)
+        .ok_or_else(|| PebbleError::Internal("IMAP target folder not found".into()))?;
+    store.move_message_to_folder_with_remote_id(
+        &message.id,
+        &target_folder.id,
+        &target_uid.to_string(),
+    )
+}
+
 pub(crate) fn refresh_search_documents(
     state: &AppState,
     message_ids: &[String],
@@ -245,7 +321,9 @@ pub(super) fn find_folder_by_role(
     account_id: &str,
     role: FolderRole,
 ) -> std::result::Result<pebble_core::Folder, PebbleError> {
-    crate::patch::folders::find_preferred_folder_by_role(&state.store, account_id, role.clone())?
+    state
+        .store
+        .find_folder_by_role(account_id, role.clone())?
         .ok_or_else(|| PebbleError::Internal(format!("No {:?} folder found", role)))
 }
 

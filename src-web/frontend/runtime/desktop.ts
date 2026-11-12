@@ -18,7 +18,10 @@ const DESKTOP_ONLY_COMMANDS: Record<string, DesktopCommandHandler> = {
   set_start_hidden_to_tray: () => {
     throw new Error("Start hidden to tray is only available in the desktop app");
   },
-  set_keep_running_in_background: () => {
+  // Upstream synchronizes its native close guard on mount. Browsers have no
+  // native guard; user preference changes use the rejecting Web command below.
+  set_keep_running_in_background: () => undefined,
+  set_web_keep_running_in_background: () => {
     throw new Error("Close behavior is only available in the desktop app");
   },
   set_tray_menu_labels: () => undefined,

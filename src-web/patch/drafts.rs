@@ -8,9 +8,7 @@ pub(crate) fn ensure_local_drafts_folder(
     store: &Store,
     account_id: &str,
 ) -> Result<Folder, PebbleError> {
-    if let Some(folder) =
-        crate::patch::folders::find_preferred_folder_by_role(store, account_id, FolderRole::Drafts)?
-    {
+    if let Some(folder) = store.find_folder_by_role(account_id, FolderRole::Drafts)? {
         return Ok(folder);
     }
 

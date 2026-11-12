@@ -21,6 +21,9 @@ use crate::state::OAuthAccountLockRegistry;
 
 const WEB_REALTIME_INTERVAL_KEY: &str = "web_realtime_interval_secs";
 
+#[cfg(test)]
+mod tests;
+
 fn initial_poll_interval(
     crypto: &pebble_crypto::CryptoService,
     store: &Store,
@@ -94,6 +97,7 @@ pub struct SyncManager {
     preferred_poll_interval_secs: AtomicU64,
     ws_broadcast: broadcast::Sender<String>,
     handles: Mutex<HashMap<String, SyncHandle>>,
+    lifecycle_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl SyncManager {
@@ -117,6 +121,7 @@ impl SyncManager {
             preferred_poll_interval_secs: AtomicU64::new(preferred_poll_interval_secs),
             ws_broadcast,
             handles: Mutex::new(HashMap::new()),
+            lifecycle_locks: Mutex::new(HashMap::new()),
         }
     }
 
@@ -164,6 +169,26 @@ impl SyncManager {
     }
 
     pub async fn start_account(
+        self: &Arc<Self>,
+        account_id: String,
+        poll_interval_secs: Option<u64>,
+    ) -> Result<(), PebbleError> {
+        let lock = self.account_lifecycle_lock(&account_id).await;
+        let _guard = lock.lock().await;
+        self.start_account_inner(account_id, poll_interval_secs)
+            .await
+    }
+
+    async fn account_lifecycle_lock(&self, account_id: &str) -> Arc<Mutex<()>> {
+        self.lifecycle_locks
+            .lock()
+            .await
+            .entry(account_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
+    async fn start_account_inner(
         self: &Arc<Self>,
         account_id: String,
         poll_interval_secs: Option<u64>,
@@ -273,15 +298,67 @@ impl SyncManager {
     }
 
     pub async fn stop_account(&self, account_id: &str) -> bool {
-        let mut handles = self.handles.lock().await;
-        let Some(handle) = handles.remove(account_id) else {
+        let lock = self.account_lifecycle_lock(account_id).await;
+        let _guard = lock.lock().await;
+        self.stop_account_inner(account_id).await
+    }
+
+    async fn stop_account_inner(&self, account_id: &str) -> bool {
+        let handle = self.handles.lock().await.remove(account_id);
+        let Some(handle) = handle else {
             return false;
         };
         if !handle.task.is_finished() {
             let _ = handle.stop_tx.send(true);
             handle.task.abort();
         }
+        // Cancellation must complete before writing a new sync scope. The old
+        // worker may otherwise persist a stale cursor after the range update.
+        let _ = handle.task.await;
         true
+    }
+
+    pub async fn update_account_sync_range(
+        self: &Arc<Self>,
+        account_id: String,
+        days: Option<u32>,
+        poll_interval_secs: Option<u64>,
+    ) -> Result<(), PebbleError> {
+        pebble_store::accounts::validate_sync_range_days(days)?;
+        let lock = self.account_lifecycle_lock(&account_id).await;
+        let _guard = lock.lock().await;
+        let account = self
+            .store
+            .get_account(&account_id)?
+            .ok_or_else(|| PebbleError::Internal(format!("Account not found: {account_id}")))?;
+        if account.provider == ProviderType::Pop3 && days.is_some() {
+            return Err(PebbleError::Validation(
+                "POP3 does not support a bounded sync range".into(),
+            ));
+        }
+        let current = self
+            .store
+            .get_sync_state(&account_id)?
+            .and_then(|state| state.sync_range_days);
+        let worker_active = self
+            .handles
+            .lock()
+            .await
+            .get(&account_id)
+            .is_some_and(|handle| !handle.task.is_finished());
+        if current == days && worker_active {
+            return Ok(());
+        }
+        if current != days {
+            self.stop_account_inner(&account_id).await;
+            let now = pebble_core::now_timestamp();
+            self.store.update_sync_state(&account_id, |state| {
+                state.sync_range_days = days;
+                state.sync_since = pebble_store::accounts::sync_range_cutoff(days, now);
+            })?;
+        }
+        self.start_account_inner(account_id, poll_interval_secs)
+            .await
     }
 
     pub async fn apply_realtime_preference(

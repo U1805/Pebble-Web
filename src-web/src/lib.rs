@@ -20,6 +20,8 @@ pub mod realtime;
 pub mod snooze_watcher;
 pub mod state;
 pub mod sync_runtime;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use axum::{extract::DefaultBodyLimit, routing::post, Router};
 use tower_http::services::{ServeDir, ServeFile};

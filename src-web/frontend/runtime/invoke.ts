@@ -54,7 +54,9 @@ export async function invokeWeb<T>(command: string, args?: InvokeArgs): Promise<
 
   switch (command) {
     case "get_profile_storage_namespace": {
-      const namespace = await postCommand<string>(command, args);
+      // Bootstrap runs before the login screen. This single-user browser
+      // namespace is stable and must not depend on an authenticated request.
+      const namespace = "web";
       initializeWebNotificationPreference(namespace);
       return namespace as T;
     }

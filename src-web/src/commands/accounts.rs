@@ -16,6 +16,8 @@ use crate::state::AppStateRef;
 #[derive(Deserialize)]
 pub struct AddAccountRequest {
     #[serde(default)]
+    pub sync_range_days: Option<u32>,
+    #[serde(default)]
     pub account_label: Option<String>,
     pub email: String,
     pub display_name: String,
@@ -351,6 +353,7 @@ pub async fn add_account(state: AppStateRef, args: Value) -> Result<Value, ApiEr
     let request: AddAccountRequest =
         serde_json::from_value(args.get("request").cloned().unwrap_or(Value::Null))
             .map_err(|e| ApiError::BadRequest(format!("invalid add_account args: {e}")))?;
+    pebble_store::accounts::validate_sync_range_days(request.sync_range_days)?;
     pebble_mail::sender::sender_mailbox(&pebble_core::EmailAddress {
         name: Some(request.display_name.clone()),
         address: request.email.clone(),
@@ -365,6 +368,11 @@ pub async fn add_account(state: AppStateRef, args: Value) -> Result<Value, ApiEr
         }
     };
 
+    if provider == ProviderType::Pop3 && request.sync_range_days.is_some() {
+        return Err(
+            PebbleError::Validation("POP3 does not support a bounded sync range".into()).into(),
+        );
+    }
     let incoming_label = if matches!(provider, ProviderType::Pop3) {
         "POP3"
     } else {
@@ -453,6 +461,8 @@ pub async fn add_account(state: AppStateRef, args: Value) -> Result<Value, ApiEr
         )?;
 
         state.store.update_sync_state(&account.id, |s| {
+            s.sync_range_days = request.sync_range_days;
+            s.sync_since = pebble_store::accounts::sync_range_cutoff(request.sync_range_days, now);
             s.provider = Some(if matches!(provider, ProviderType::Pop3) {
                 "pop3".to_string()
             } else {

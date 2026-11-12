@@ -18,6 +18,25 @@ use super::messages::{
 const WORKER_INTERVAL_SECS: u64 = 30;
 const WORKER_BATCH_LIMIT: i64 = 20;
 
+pub async fn retry_failed_send(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        op_id: String,
+        confirm_duplicate_risk: bool,
+    }
+    let args: Args = serde_json::from_value(args)
+        .map_err(|e| ApiError::BadRequest(format!("invalid retry_failed_send args: {e}")))?;
+    if !args.confirm_duplicate_risk {
+        return Err(PebbleError::Validation(
+            "Check Sent and confirm the risk of duplicate delivery before retrying".into(),
+        )
+        .into());
+    }
+    state.store.retry_failed_send(&args.op_id)?;
+    emit_pending_ops_changed(&state);
+    Ok(Value::Null)
+}
+
 pub(crate) fn queue_pending_for_store(
     store: &pebble_store::Store,
     message: &Message,
@@ -426,7 +445,7 @@ async fn replay_remote_archive(
                 target_folder_remote_id(state, message, payload, FolderRole::Archive)?;
             let _uid = parse_uid(message)?;
             let imap = connect_imap(state, &message.account_id).await?;
-            let result = crate::patch::imap_move::move_message_and_update_uid(
+            let result = crate::commands::messages::imap_move_tracked(
                 &imap,
                 &state.store,
                 message,
@@ -484,7 +503,7 @@ async fn replay_remote_restore(
                 target_folder_remote_id(state, message, payload, FolderRole::Inbox)?;
             let _uid = parse_uid(message)?;
             let imap = connect_imap(state, &message.account_id).await?;
-            let result = crate::patch::imap_move::move_message_and_update_uid(
+            let result = crate::commands::messages::imap_move_tracked(
                 &imap,
                 &state.store,
                 message,
@@ -549,7 +568,7 @@ async fn replay_remote_delete(
                 if trash_remote_id == source_remote_id {
                     imap.delete_message(&source_remote_id, uid).await
                 } else {
-                    crate::patch::imap_move::move_message_and_update_uid(
+                    crate::commands::messages::imap_move_tracked(
                         &imap,
                         &state.store,
                         message,
@@ -604,7 +623,7 @@ async fn replay_remote_move_to_folder(
                 target_folder_remote_id(state, message, payload, FolderRole::Inbox)?;
             let _uid = parse_uid(message)?;
             let imap = connect_imap(state, &message.account_id).await?;
-            let result = crate::patch::imap_move::move_message_and_update_uid(
+            let result = crate::commands::messages::imap_move_tracked(
                 &imap,
                 &state.store,
                 message,
@@ -691,14 +710,11 @@ fn apply_pending_local_commit(
             if let Some(folder_id) = string_field(&payload, "target_folder_id")
                 .or_else(|| string_field(&payload, "archive_folder_id"))
                 .or_else(|| {
-                    crate::patch::folders::find_preferred_folder_by_role(
-                        store,
-                        &op.account_id,
-                        FolderRole::Archive,
-                    )
-                    .ok()
-                    .flatten()
-                    .map(|folder| folder.id)
+                    store
+                        .find_folder_by_role(&op.account_id, FolderRole::Archive)
+                        .ok()
+                        .flatten()
+                        .map(|folder| folder.id)
                 })
             {
                 store.move_message_to_folder(&op.message_id, &folder_id)?;

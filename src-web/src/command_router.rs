@@ -16,6 +16,9 @@ use crate::commands::{
 use crate::error::ApiError;
 use crate::state::AppStateRef;
 
+#[cfg(test)]
+mod tests;
+
 /// Web 命令契约的唯一公开清单。
 pub const SUPPORTED_COMMANDS: &[&str] = &[
     "login",
@@ -102,6 +105,8 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "batch_star",
     "trigger_sync",
     "start_sync",
+    "get_account_sync_range",
+    "update_account_sync_range",
     "stop_sync",
     "set_realtime_preference",
     "reindex_search",
@@ -125,6 +130,8 @@ pub const SUPPORTED_COMMANDS: &[&str] = &[
     "cleanup_staged_compose_attachment",
     "get_attachment_path",
     "save_draft",
+    "get_draft",
+    "retry_failed_send",
     "delete_draft",
     "list_email_templates",
     "save_email_template",
@@ -239,7 +246,7 @@ async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json
             attachments::cleanup_staged_compose_attachment(state, args).await?,
         )),
         "get_attachment_path" => Ok(Json(attachments::get_attachment_path(state, args).await?)),
-        "save_draft" | "delete_draft" => {
+        "save_draft" | "delete_draft" | "get_draft" => {
             Ok(Json(drafts::dispatch_command(state, command, args).await?))
         }
         "list_email_templates" => Ok(Json(user_data::list_email_templates(state, args).await?)),
@@ -343,6 +350,13 @@ async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json
             Ok(Json(batch::dispatch_command(state, command, args).await?))
         }
         // 同步（4.6）与待处理队列
+        "get_account_sync_range" => Ok(Json(sync_cmd::get_account_sync_range(state, args).await?)),
+        "update_account_sync_range" => Ok(Json(
+            sync_cmd::update_account_sync_range(state, args).await?,
+        )),
+        "retry_failed_send" => Ok(Json(
+            pending_mail_ops::retry_failed_send(state, args).await?,
+        )),
         "trigger_sync" => Ok(Json(sync_cmd::trigger_sync(state, args).await?)),
         "start_sync" => Ok(Json(sync_cmd::start_sync(state, args).await?)),
         "stop_sync" => Ok(Json(sync_cmd::stop_sync(state, args).await?)),

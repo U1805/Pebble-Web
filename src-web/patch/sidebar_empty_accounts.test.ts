@@ -5,7 +5,7 @@ import { patchSidebarEmptyAccounts } from "./sidebar_empty_accounts";
 
 describe("Sidebar empty-account compatibility patch", () => {
   it("stabilizes the current upstream Sidebar without copying the component", () => {
-    const source = readFileSync(path.join(process.cwd(), "src/components/Sidebar.tsx"), "utf8");
+    const source = readFileSync(path.join(process.cwd(), "src/components/SidebarClassic.tsx"), "utf8");
     const patched = patchSidebarEmptyAccounts(source);
 
     expect(patched).toContain("setActiveAccountId(null)");

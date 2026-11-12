@@ -97,3 +97,40 @@ pub async fn reindex_search(state: AppStateRef, _args: Value) -> Result<Value, A
         .map_err(ApiError::from_pebble)?;
     Ok(json!(count))
 }
+
+pub async fn get_account_sync_range(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        account_id: String,
+    }
+    let args: Args = serde_json::from_value(args)
+        .map_err(|e| ApiError::BadRequest(format!("invalid get_account_sync_range args: {e}")))?;
+    if state.store.get_account(&args.account_id)?.is_none() {
+        return Err(pebble_core::PebbleError::Internal(format!(
+            "Account not found: {}",
+            args.account_id
+        ))
+        .into());
+    }
+    Ok(json!(state
+        .store
+        .get_sync_state(&args.account_id)?
+        .and_then(|state| state.sync_range_days)))
+}
+
+pub async fn update_account_sync_range(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        account_id: String,
+        days: Option<u32>,
+        poll_interval_secs: Option<u64>,
+    }
+    let args: Args = serde_json::from_value(args).map_err(|e| {
+        ApiError::BadRequest(format!("invalid update_account_sync_range args: {e}"))
+    })?;
+    state
+        .sync_manager
+        .update_account_sync_range(args.account_id, args.days, args.poll_interval_secs)
+        .await?;
+    Ok(Value::Null)
+}
