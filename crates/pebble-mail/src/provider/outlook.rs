@@ -1,3 +1,6 @@
+#[path = "outlook_folders.rs"]
+mod folder_management;
+
 use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -18,6 +21,9 @@ use pebble_core::{
 const GRAPH_API_BASE: &str = "https://graph.microsoft.com/v1.0/me";
 const GRAPH_MESSAGE_SELECT: &str = "id,subject,bodyPreview,body,from,toRecipients,ccRecipients,isRead,flag,isDraft,receivedDateTime,internetMessageId,conversationId,hasAttachments,categories";
 pub(crate) const MAX_GRAPH_CONTINUATION_PAGES: usize = 1_000;
+/// Messages per Graph delta page. Every page is persisted (and its
+/// continuation checkpointed) before the next is requested.
+pub(crate) const OUTLOOK_DELTA_PAGE_SIZE: u32 = 100;
 
 // ---------------------------------------------------------------------------
 // Microsoft Graph API response types (internal)
@@ -156,7 +162,7 @@ fn outlook_delta_bootstrap_url(folder_id: &str, sync_since: Option<i64>) -> Resu
     .map_err(|error| PebbleError::Network(format!("Build Outlook delta URL: {error}")))?;
     {
         let mut query = url.query_pairs_mut();
-        query.append_pair("$top", "50");
+        query.append_pair("$top", &OUTLOOK_DELTA_PAGE_SIZE.to_string());
         query.append_pair("$select", GRAPH_MESSAGE_SELECT);
         if let Some(since) = sync_since {
             let (year, month, day) = pebble_core::utc_date_from_unix_seconds(since);
@@ -342,11 +348,6 @@ struct GraphFolder {
     child_folder_count: Option<i64>,
     #[serde(rename = "wellKnownName")]
     well_known_name: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct GraphFolderList {
-    value: Vec<GraphFolder>,
 }
 
 #[derive(Deserialize)]
@@ -638,6 +639,8 @@ pub struct OutlookProvider {
     client: Client,
     access_token: RwLock<String>,
     account_id: String,
+    #[cfg(test)]
+    test_folder_endpoint: RwLock<Option<String>>,
 }
 
 struct OutlookGraphAttachmentPageOperations<'a> {
@@ -732,6 +735,8 @@ impl OutlookProvider {
             client: http_client_with_proxy(None).expect("failed to build Outlook HTTP client"),
             access_token: RwLock::new(access_token),
             account_id,
+            #[cfg(test)]
+            test_folder_endpoint: RwLock::new(None),
         }
     }
 
@@ -744,6 +749,8 @@ impl OutlookProvider {
             client: http_client_with_proxy(proxy.as_ref())?,
             access_token: RwLock::new(access_token),
             account_id,
+            #[cfg(test)]
+            test_folder_endpoint: RwLock::new(None),
         })
     }
 
@@ -759,6 +766,8 @@ impl OutlookProvider {
     }
 
     async fn get(&self, url: &str) -> Result<reqwest::Response> {
+        #[cfg(test)]
+        let url = self.test_folder_url(url);
         self.client
             .get(url)
             .bearer_auth(self.token())
@@ -1187,32 +1196,7 @@ impl MailTransport for OutlookProvider {
 #[async_trait]
 impl FolderProvider for OutlookProvider {
     async fn list_folders(&self) -> Result<Vec<Folder>> {
-        let url = format!("{GRAPH_API_BASE}/mailFolders?$top=100");
-        let resp = self.get(&url).await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(PebbleError::Network(format!(
-                "Failed to list folders (status {status}): {text}"
-            )));
-        }
-        let folder_list: GraphFolderList = resp
-            .json()
-            .await
-            .map_err(|e| PebbleError::Network(format!("Failed to parse folder list: {e}")))?;
-
-        let account_id = &self.account_id;
-        Ok(folder_list
-            .value
-            .iter()
-            .filter(|gf| {
-                !should_hide_outlook_folder(
-                    gf.display_name.as_deref(),
-                    gf.well_known_name.as_deref(),
-                )
-            })
-            .map(|gf| graph_folder_to_folder(gf, account_id))
-            .collect())
+        self.list_managed_folders().await
     }
 
     async fn move_message(&self, remote_id: &str, to_folder_id: &str) -> Result<String> {
@@ -1532,16 +1516,6 @@ impl DraftProvider for OutlookProvider {
             .map_err(|e| PebbleError::Network(format!("Failed to parse drafts list: {e}")))?;
 
         Ok(list.value.iter().map(graph_message_to_draft).collect())
-    }
-}
-
-impl MailProvider for OutlookProvider {
-    fn as_category_provider(&self) -> Option<&dyn CategoryProvider> {
-        Some(self)
-    }
-
-    fn as_draft_provider(&self) -> Option<&dyn DraftProvider> {
-        Some(self)
     }
 }
 

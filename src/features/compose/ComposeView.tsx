@@ -1,11 +1,18 @@
 import { senderIdentityLabel } from "@/lib/accountIdentity";
 import { useState, useEffect, useRef } from "react";
+import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import Button from "@/components/ui/Button";
+import IconButton from "@/components/ui/IconButton";
+import { cancelSendFollowUp, createThreadWatch, deadlineInDays } from "@/features/agent/api";
+import { useNotifySettings } from "@/features/notify/api";
+import Popover from "@/components/ui/Popover";
 import { EditorContent } from "@tiptap/react";
 import {
-  ArrowLeft, Send, X, AlertCircle,
+  ArrowLeft, Send, X, AlertCircle, Clock,
   Type, FileCode2, Hash, Eye, EyeOff,
   Paperclip, FileText, Trash2, BookTemplate,
   ChevronDown, ChevronRight,
+  BellPlus,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useMailStore } from "@/stores/mail.store";
@@ -21,14 +28,27 @@ import { useComposeDraft, loadDraftFromStorage, clearDraftStorage } from "@/hook
 import { cleanupStagedComposeAttachment, deleteDraft, stageComposeAttachment } from "@/lib/api";
 import { appendReplyQuoteHtml, useComposeEditor } from "@/hooks/useComposeEditor";
 import { useConfirmStore } from "@/stores/confirm.store";
-import { useToastStore } from "@/stores/toast.store";
+import { toastError, useToastStore } from "@/stores/toast.store";
+import { formatError } from "@/lib/extractErrorMessage";
 import type { Account } from "@/lib/ipc-types";
 import type { ComposeAttachment } from "./compose-draft";
-import { ModeButton, EditorToolbar, MarkdownToolbar, composeStyles } from "./ComposeToolbar";
+import { ModeButton, EditorToolbar, MarkdownToolbar } from "./ComposeToolbar";
 import { subjectAfterAddingAttachments } from "./attachment-subject";
 import { isValidEmailAddress, mergePendingRecipient } from "./recipient-utils";
 import { queryClient } from "@/lib/query-client";
+import { queueControlledSend, restoreControlledSend, deleteControlledSend, listControlledSends, type ControlledSend } from "@/lib/send-controls-api";
+import { useControlledSends } from "./ScheduledSendsView";
+import { countdownSeconds, scheduledInstant } from "./send-control-time";
+import { loadUndoSeconds } from "./send-controls-settings";
+import ScheduleTimeInput from "./ScheduleTimeInput";
+import { useSendControlsStore } from "@/stores/send-controls.store";
+import "./send-controls.css";
 import { threadMessagesQueryKey } from "@/hooks/queries/useThreadMessagesQuery";
+
+function modEnterLabel() {
+  const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent);
+  return isMac ? "⌘↩" : "Ctrl+Enter";
+}
 
 export default function ComposeView() {
   const composeMode = useComposeStore((s) => s.composeMode);
@@ -45,6 +65,9 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
   const { t } = useTranslation();
   const composeMode = useComposeStore((s) => s.composeMode);
   const composeReplyTo = useComposeStore((s) => s.composeReplyTo);
+  // "Remind me if there's no reply" (#107): follow the thread after sending.
+  const [followUp, setFollowUp] = useState(false);
+  const followUpDays = useNotifySettings().data?.defaults.followUpDays ?? 3;
   const composePrefill = useComposeStore((s) => s.composePrefill);
   const closeCompose = useComposeStore((s) => s.closeCompose);
   const showComposeLeaveConfirm = useComposeStore((s) => s.showComposeLeaveConfirm);
@@ -57,6 +80,15 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
   const [sendInProgress, setSendInProgress] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
   const composeDraft = useComposeStore((s) => s.composeDraft);
+  const [showSchedule, setShowSchedule] = useState(false);
+  const [scheduleValue, setScheduleValue] = useState("");
+  const [pendingSend, setPendingSend] = useState<ControlledSend | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [reviewBeforeRetry, setReviewBeforeRetry] = useState(false);
+  const [queueReplyUnknown, setQueueReplyUnknown] = useState(false);
+  const sendRequestIdRef = useRef<string | null>(null);
+  const controlledSends = useControlledSends(Boolean(pendingSend));
 
   const isReply = composeMode === "reply" || composeMode === "reply-all";
   const restoredDraft = useRef(
@@ -113,6 +145,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
   // Attachments are part of the draft snapshot and must be declared before
   // the draft persistence hook.
   const attachInputRef = useRef<HTMLInputElement>(null);
+  const templatesButtonRef = useRef<HTMLButtonElement>(null);
   const [attachments, setAttachments] = useState<ComposeAttachment[]>(() =>
     restoredDraft.current?.attachments ?? [],
   );
@@ -144,7 +177,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const [showSaveTemplate, setShowSaveTemplate] = useState(false);
   const [templateName, setTemplateName] = useState("");
-  const [showQuotedReply, setShowQuotedReply] = useState(false);
+  const [showQuotedReply, setShowQuotedReply] = useState(true);
 
   async function refreshTemplates() {
     try {
@@ -225,7 +258,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
     };
   }, []);
 
-  async function cleanupSavedDrafts(context: "send" | "discard") {
+  async function cleanupSavedDrafts(context: "send" | "schedule" | "discard") {
     const draftIdsToDelete = await cancelPendingDraftSaves();
     const deletionResults = await Promise.allSettled(
       Object.entries(draftIdsToDelete).map(([draftAccountId, draftId]) =>
@@ -270,7 +303,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
       }
       useToastStore.getState().addToast({
         type: "error",
-        message: context === "send"
+        message: context === "schedule" ? t("sendControls.draftCleanupFailed") : context === "send"
           ? t(
               "compose.draftCleanupFailed",
               "Sent, but failed to remove the saved draft. You can delete it from Drafts.",
@@ -331,13 +364,108 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
   }
 
   useEffect(() => {
-    if (!sendError) return;
-    const timer = setTimeout(() => setSendError(null), 5000);
-    return () => clearTimeout(timer);
-  }, [sendError]);
+    useSendControlsStore.setState({ composeUndoId: pendingSend?.id ?? null });
+    return () => useSendControlsStore.setState({ composeUndoId: null });
+  }, [pendingSend?.id]);
 
-  async function handleSend() {
+  useEffect(() => {
+    if (!pendingSend) return;
+    const update = () => setSecondsLeft(countdownSeconds(pendingSend.dueAt));
+    update();
+    const timer = setInterval(update, 100);
+    return () => clearInterval(timer);
+  }, [pendingSend]);
+
+  useEffect(() => {
+    if (!pendingSend || undoBusy) return;
+    const job = controlledSends.data?.find((item) => item.id === pendingSend.id);
+    if (job?.state === "sent") {
+      setPendingSend(null);
+      void (async () => {
+        // Native queue ownership cleans source drafts even after navigation/restart.
+        await cleanupAllStagedAttachments();
+        clearDraftStorage();
+        useComposeStore.getState().setComposeDirty(false);
+        closeCompose();
+      })();
+    } else if (job?.state === "review") {
+      setPendingSend(null);
+      setReviewBeforeRetry(true);
+      setSendError(t("sendControls.reviewWarning"));
+      sendInProgressRef.current = false;
+      setSendInProgress(false);
+      resumeDraftSaves();
+    } else if (job?.state === "draft") {
+      setPendingSend(null);
+      sendRequestIdRef.current = null;
+      sendInProgressRef.current = false;
+      setSendInProgress(false);
+      resumeDraftSaves();
+    }
+  }, [controlledSends.data, pendingSend, undoBusy]);
+
+  async function handleUndo() {
+    if (!pendingSend || undoBusy) return;
+    setUndoBusy(true);
+    try {
+      const job = controlledSends.data?.find((item) => item.id === pendingSend.id) ?? pendingSend;
+      const snapshot = await restoreControlledSend(job);
+      await cleanupAllStagedAttachments();
+      stagedAttachmentPathsRef.current = new Set(snapshot.attachments.map((a) => a.path));
+      attachmentsRef.current = snapshot.attachments;
+      setAttachments(snapshot.attachments);
+      setPendingSend(null);
+      sendInProgressRef.current = false;
+      setSendInProgress(false);
+      sendRequestIdRef.current = null;
+      resumeDraftSaves();
+      // Source drafts were never deleted; removing this cancelled backup is safe.
+      void deleteControlledSend({ ...job, revision: job.revision + 1 }).catch(() => {});
+    } catch {
+      setSendError(t("sendControls.error"));
+      void controlledSends.refetch();
+    } finally { setUndoBusy(false); }
+  }
+
+  async function resolveQueueReply() {
+    try {
+      const jobs = await listControlledSends();
+      const job = jobs.find((item) => item.id === sendRequestIdRef.current);
+      setQueueReplyUnknown(false);
+      if (job) {
+        setPendingSend(job);
+        // Use the reply itself when the query cache has not caught up yet.
+        await queryClient.invalidateQueries({ queryKey: ["send-controls"] });
+      } else {
+        sendInProgressRef.current = false;
+        setSendInProgress(false);
+        resumeDraftSaves();
+        setSendError(t("sendControls.error"));
+      }
+    } catch {
+      // A lost IPC reply is not evidence that queueing failed. Keep the copy inert.
+      setQueueReplyUnknown(true);
+    }
+  }
+
+  async function handleSend(scheduleAt?: number) {
     if (sendInProgressRef.current || discardInProgressRef.current) return;
+    if (reviewBeforeRetry) {
+      if (!(await useConfirmStore.getState().confirm({ title: t("sendControls.review"), message: t("sendControls.restoreWarning") }))) return;
+      try {
+        const jobs = await listControlledSends();
+        const job = jobs.find((item) => item.id === sendRequestIdRef.current);
+        if (job?.state === "review") {
+          const restored = await restoreControlledSend(job);
+          await Promise.allSettled(restored.attachments.map((attachment) => cleanupStagedComposeAttachment(attachment.path)));
+        } else if (job && job.state !== "draft") {
+          setSendError(t("sendControls.error"));
+          return;
+        }
+      } catch { setSendError(t("sendControls.error")); return; }
+      setReviewBeforeRetry(false);
+      sendRequestIdRef.current = null;
+    }
     const finalTo = mergePendingRecipient(to, toInputValue).filter(Boolean);
     const finalCc = mergePendingRecipient(cc, ccInputValue).filter(Boolean);
     const finalBcc = mergePendingRecipient(bcc, bccInputValue).filter(Boolean);
@@ -382,9 +510,10 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
       bodyText = editor.getText();
     } else if (editorMode === "html") {
       bodyHtml = rawSource;
-      const tmp = document.createElement("div");
-      tmp.innerHTML = rawSource;
-      bodyText = tmp.textContent || tmp.innerText || "";
+      // Parse in an inert document: assigning innerHTML on a live-document
+      // element would load images and fire inline handlers in the source.
+      const parsed = new DOMParser().parseFromString(rawSource, "text/html");
+      bodyText = parsed.body.textContent || "";
     } else {
       if (editor) {
         editor.commands.setContent(rawSource);
@@ -399,6 +528,56 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
         ? composeReplyTo.message_id_header
         : undefined);
 
+    const startFollowUp = (anchor: string) => {
+      if (!followUp) return;
+      void createThreadWatch({
+        accountId: fromAccountId,
+        messageId: isReply && composeReplyTo?.account_id === fromAccountId ? composeReplyTo.id : undefined,
+        subject: finalSubject,
+        participants: [...finalTo, ...finalCc],
+        // Counted from when the mail actually goes out.
+        deadline: deadlineInDays(followUpDays, scheduleAt !== undefined ? scheduleAt * 1000 : Date.now()),
+        // Replies count from then too, not from when it was queued.
+        startsAt: scheduleAt ?? null,
+        anchor,
+      }).catch((error) => console.warn("Failed to follow up on the sent message", error));
+    };
+
+    const undoSeconds = loadUndoSeconds();
+    if (scheduleAt !== undefined || undoSeconds > 0) {
+      try {
+        // Complete autosave first, but do not delete the source draft during Undo.
+        await flushDraftSave({ to: finalTo, cc: finalCc, bcc: finalBcc });
+        await cancelPendingDraftSaves();
+        const requestId = sendRequestIdRef.current ??= crypto.randomUUID();
+        const job = await queueControlledSend({
+          sourceDrafts: Object.entries(draftIdsByAccountRef.current).map(([accountId, id]) => ({ accountId, id })),
+          accountId: fromAccountId, to: finalTo, cc: finalCc, bcc: finalBcc,
+          subject: finalSubject, bodyText, bodyHtml: outgoingBodyHtml || undefined,
+          inReplyTo, editorMode, composeMode: composeMode ?? "new",
+          rawSource, richTextHtml: editorMode === "rich" ? bodyHtml : richTextHtml,
+          quotedReplyHtml, attachments: attachmentsRef.current,
+        }, scheduleAt !== undefined ? { dueAt: scheduleAt } : { undoSeconds }, requestId);
+        // Undo / delete of this send cancels the follow-up (send_controls.rs).
+        startFollowUp(`send:${requestId}`);
+        if (scheduleAt !== undefined) {
+          // The independently encrypted scheduled copy now owns its attachment lifetime.
+          // Source drafts stay protected by durable queue ownership until delivery/cancellation.
+          await cleanupAllStagedAttachments();
+          clearDraftStorage();
+          useComposeStore.getState().setComposeDirty(false);
+          useToastStore.getState().addToast({ message: t("sendControls.queued"), type: "success" });
+          closeCompose();
+        } else { setPendingSend(job); }
+      } catch {
+        setQueueReplyUnknown(true);
+        await resolveQueueReply();
+      }
+      return;
+    }
+
+    const directAnchor = `send:${crypto.randomUUID()}`;
+    startFollowUp(directAnchor);
     sendMutation.mutate(
       {
         accountId: fromAccountId,
@@ -427,10 +606,10 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           })();
         },
         onError: (e) => {
+          if (followUp) void cancelSendFollowUp(directAnchor).catch(() => {});
           sendInProgressRef.current = false;
           setSendInProgress(false);
-          const msg = e instanceof Error ? e.message : String(e);
-          setSendError(msg || t("compose.sendError", "Failed to send"));
+          setSendError(formatError(e, { fallbackKey: "compose.sendError", fallback: "Failed to send" }));
         },
       },
     );
@@ -473,7 +652,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
       useComposeStore.getState().setComposeDirty(false);
       confirmCloseCompose();
     } catch (error) {
-      useToastStore.getState().addToast({ type: "error", message: String(error) });
+      toastError(error, "errors.saveDraft");
     } finally {
       setIsSaving(false);
     }
@@ -488,93 +667,168 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           ? t("compose.forward", "Forward")
           : t("compose.newMessage", "New Message");
   const hasToRecipient = to.some(Boolean) || isValidEmailAddress(toInputValue);
-  const sendDisabled = sendInProgress
-    || sendMutation.isPending
-    || pendingAttachmentStagingCount > 0
-    || !fromAccountId
-    || !hasToRecipient;
+  const isSending = sendInProgress || sendMutation.isPending;
+  const sendDisabledReason = isSending
+    ? null
+    : !fromAccountId
+      ? t("compose.sendDisabledNoAccount", "Add an account to send mail")
+      : pendingAttachmentStagingCount > 0
+        ? t("compose.sendDisabledUploading", "Attachments are still uploading")
+        : !hasToRecipient
+          ? t("compose.sendDisabledNoRecipient", "Add a recipient")
+          : null;
+  const sendDisabled = isSending || sendDisabledReason !== null;
+
+  // ─── Initial focus: "To" for a new message, the body for reply/forward ──────
+  const initialFocusDoneRef = useRef(false);
+  useEffect(() => {
+    if (initialFocusDoneRef.current || !editorReady) return;
+    initialFocusDoneRef.current = true;
+    const frame = requestAnimationFrame(() => {
+      // Respect focus the user already placed inside the form, and any open dialog.
+      const active = document.activeElement;
+      if (active && active !== document.body && active.closest("[data-compose-root], [role=dialog], [role=alertdialog]")) return;
+      const wantsRecipient = !composeMode || composeMode === "new";
+      if (wantsRecipient && to.filter(Boolean).length === 0) {
+        document.getElementById("compose-to-input")?.focus();
+        return;
+      }
+      if (wantsRecipient && !subjectRef.current.trim()) {
+        document.getElementById("compose-subject")?.focus();
+        return;
+      }
+      if (editorMode === "rich" && editor) {
+        editor.commands.focus?.("start");
+      } else {
+        textareaRef.current?.focus();
+        textareaRef.current?.setSelectionRange(0, 0);
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+    // Runs once, as soon as the editor is ready.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [editorReady]);
+
+  function handleComposeKeyDown(event: ReactKeyboardEvent<HTMLDivElement>) {
+    if (event.key !== "Enter" || !(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return;
+    if (event.nativeEvent.isComposing) return;
+    // Mod-Enter sends from anywhere in the form, including inside the editor
+    // (capture phase so ProseMirror's own Mod-Enter binding never sees it).
+    event.preventDefault();
+    event.stopPropagation();
+    if (showComposeLeaveConfirm) return;
+    if (sendDisabled) {
+      if (sendDisabledReason) setSendError(sendDisabledReason);
+      return;
+    }
+    void handleSend();
+  }
 
   return (
     <div
+      data-compose-root=""
       aria-busy={sendInProgress}
-      inert={sendInProgress}
-      style={{
-        display: "flex",
-        flexDirection: "column",
-        height: "100%",
-        pointerEvents: sendInProgress ? "none" : undefined,
-      }}
+      onKeyDownCapture={handleComposeKeyDown}
+      className="compose-view"
     >
+      {pendingSend && <div className="send-controls-banner" role="status">
+        <span>{secondsLeft > 0 ? t("sendControls.countdown", { count: secondsLeft }) : t("sendControls.undoWaiting")}</span>
+        <Button size="sm" variant="primary" loading={undoBusy} onClick={() => void handleUndo()}>{t("sendControls.undo")}</Button>
+        <small>{t("sendControls.undoHint")}</small>
+        {sendError && <p role="alert">{sendError}</p>}
+      </div>}
+      {queueReplyUnknown && <div role="alert" className="send-controls-banner">
+        {t("sendControls.queueReplyUnknown")}
+        <Button size="sm" onClick={() => void resolveQueueReply()}>{t("sendControls.refresh")}</Button>
+      </div>}
+      <div inert={sendInProgress} className="compose-view__body">
       {/* Header */}
-      <div
-        style={{
-          display: "flex", alignItems: "center", justifyContent: "space-between",
-          padding: "10px 20px",
-          borderBottom: "1px solid var(--color-border)",
-          flexShrink: 0,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: "12px" }}>
-          <button
+      <div className="compose-header">
+        <div className="compose-header__lead">
+          <Button
+            variant="ghost"
+            size="sm"
             onClick={closeCompose}
-            style={composeStyles.backBtn}
-            onMouseEnter={(e) => { e.currentTarget.style.backgroundColor = "var(--color-bg-hover, rgba(0,0,0,0.04))"; }}
-            onMouseLeave={(e) => { e.currentTarget.style.backgroundColor = "transparent"; }}
+            icon={<ArrowLeft size={14} />}
           >
-            <ArrowLeft size={16} />
             {t("compose.back", "Back")}
-          </button>
-          <span style={{ fontWeight: 600, fontSize: "15px", color: "var(--color-text-primary)" }}>
+          </Button>
+          <h2 className="compose-header__title">
             {title}
-          </span>
+          </h2>
         </div>
-        <button
-          onClick={handleSend}
-          disabled={sendDisabled}
-          style={{
-            display: "flex", alignItems: "center", gap: "6px",
-            padding: "7px 20px",
-            backgroundColor: sendInProgress || sendMutation.isPending ? "var(--color-text-secondary)" : "var(--color-accent, #2563eb)",
-            color: "#fff", border: "none", borderRadius: "6px",
-            cursor: sendDisabled ? "default" : "pointer",
-            opacity: hasToRecipient ? 1 : 0.5,
-            fontSize: "13px", fontWeight: 500,
-          }}
-        >
-          <Send size={14} />
-          {sendInProgress || sendMutation.isPending ? t("compose.sending", "Sending...") : t("compose.send", "Send")}
-        </button>
+        <div className="compose-header__actions">
+          {sendDisabledReason && (
+            <span id="compose-send-disabled-reason" className="compose-send-hint">
+              {sendDisabledReason}
+            </span>
+          )}
+          <IconButton
+            size="md"
+            label={t("agent.composeFollowUp", { count: followUpDays, defaultValue: "Remind me if there's no reply in {{count}} days" })}
+            icon={<BellPlus size={16} />}
+            pressed={followUp}
+            onClick={() => setFollowUp((value) => !value)}
+          />
+          <Button
+            variant="secondary"
+            aria-expanded={showSchedule}
+            onClick={() => setShowSchedule((value) => !value)}
+            disabled={sendDisabled}
+            aria-describedby={sendDisabledReason ? "compose-send-disabled-reason" : undefined}
+            title={sendDisabledReason ?? undefined}
+            icon={<Clock size={14} />}
+          >
+            {t("sendControls.schedule")}
+          </Button>
+          <Button
+            variant="primary"
+            onClick={() => void handleSend()}
+            disabled={sendDisabled && !isSending}
+            loading={isSending}
+            aria-describedby={sendDisabledReason ? "compose-send-disabled-reason" : undefined}
+            aria-keyshortcuts="Meta+Enter Control+Enter"
+            title={sendDisabledReason ?? t("compose.sendShortcutHint", "Send ({{keys}})", { keys: modEnterLabel() })}
+            icon={<Send size={14} />}
+          >
+            {isSending ? t("compose.sending", "Sending...") : t("compose.send", "Send")}
+          </Button>
+        </div>
       </div>
+
+      {showSchedule && (
+        <div className="send-controls-options">
+          <ScheduleTimeInput value={scheduleValue} onChange={setScheduleValue} />
+          <Button disabled={sendDisabled || scheduledInstant(scheduleValue) === null} onClick={() => {
+            const instant = scheduledInstant(scheduleValue);
+            if (instant === null) { setSendError(t("sendControls.invalidTime")); return; }
+            void handleSend(instant);
+          }}>{t("sendControls.schedule")}</Button>
+          <small>{t("sendControls.policy")}</small>
+        </div>
+      )}
 
       {/* Error banner */}
       {sendError && (
-        <div role="alert" aria-live="assertive" style={{
-          display: "flex", alignItems: "center", gap: "8px",
-          padding: "8px 20px",
-          backgroundColor: "var(--color-error-bg, #fef2f2)",
-          color: "var(--color-error, #dc2626)",
-          fontSize: "13px",
-          borderBottom: "1px solid var(--color-border)",
-        }}>
-          <AlertCircle size={14} />
-          <span style={{ flex: 1 }}>{sendError}</span>
-          <button
+        <div role="alert" aria-live="assertive" className="compose-error-banner">
+          <AlertCircle size={14} aria-hidden="true" />
+          <span className="compose-error-banner__text">{sendError}</span>
+          <IconButton
+            label={t("common.dismiss", "Dismiss")}
+            icon={<X size={14} />}
             onClick={() => setSendError(null)}
-            aria-label={t("common.close", "Close")}
-            style={{ background: "none", border: "none", cursor: "pointer", color: "inherit", display: "flex" }}
-          >
-            <X size={14} />
-          </button>
+            style={{ color: "inherit" }}
+          />
         </div>
       )}
 
       {/* Fields + Editor */}
-      <div className="scroll-region compose-scroll" style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0, overflow: "auto" }}>
+      <div className="scroll-region compose-scroll">
         <div className="compose-form-shell">
           {/* From */}
           {accounts.length > 0 && (
-            <div style={composeStyles.fieldRow}>
-              <label htmlFor="compose-from-account" style={composeStyles.fieldLabel}>
+            <div className="compose-field-row">
+              <label htmlFor="compose-from-account" className="compose-field-label">
                 {t("compose.from", "From")}
               </label>
               <select
@@ -582,11 +836,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                 name="from"
                 value={fromAccountId}
                 onChange={(e) => setFromAccountId(e.target.value)}
-                style={{
-                  flex: 1, padding: "6px 0", border: "none",
-                  backgroundColor: "transparent", fontSize: "13px",
-                  color: "var(--color-text-primary)", cursor: "pointer",
-                }}
+                className="compose-field-control compose-field-control--select"
               >
                 {accounts.map((acc) => (
                   <option key={acc.id} value={acc.id}>
@@ -598,14 +848,14 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           )}
 
           {accounts.find((acc) => acc.id === fromAccountId)?.provider === "outlook" && (
-            <p style={{ margin: "0 0 8px", fontSize: "12px", color: "var(--color-text-secondary)" }}>
+            <p className="compose-field-note">
               {t("accountSetup.providerManagedName", "The sender name is managed by your email provider.")}
             </p>
           )}
 
           {/* To */}
-          <div style={composeStyles.fieldRow}>
-            <label id="compose-to-label" htmlFor="compose-to-input" style={composeStyles.fieldLabel}>
+          <div className="compose-field-row">
+            <label id="compose-to-label" htmlFor="compose-to-input" className="compose-field-label">
               {t("compose.to", "To")}
             </label>
             <ContactAutocomplete
@@ -617,17 +867,17 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
               accountId={fromAccountId}
               inputValue={toInputValue}
               onInputValueChange={setToInputValue}
-              placeholder="recipient@example.com"
+              placeholder={t("compose.toPlaceholder", "Name or email address")}
             />
-            <div style={{ display: "flex", gap: "4px", padding: "0 8px", flexShrink: 0 }}>
-              {!showCc && <button onClick={() => setShowCc(true)} style={composeStyles.toggleBtn}>{t("compose.cc", "Cc")}</button>}
-              {!showBcc && <button onClick={() => setShowBcc(true)} style={composeStyles.toggleBtn}>{t("compose.bcc", "Bcc")}</button>}
+            <div className="compose-field-row__actions">
+              {!showCc && <Button variant="ghost" size="sm" onClick={() => setShowCc(true)}>{t("compose.cc", "Cc")}</Button>}
+              {!showBcc && <Button variant="ghost" size="sm" onClick={() => setShowBcc(true)}>{t("compose.bcc", "Bcc")}</Button>}
             </div>
           </div>
 
           {showCc && (
-            <div style={composeStyles.fieldRow}>
-              <label id="compose-cc-label" htmlFor="compose-cc-input" style={composeStyles.fieldLabel}>
+            <div className="compose-field-row">
+              <label id="compose-cc-label" htmlFor="compose-cc-input" className="compose-field-label">
                 {t("compose.cc", "Cc")}
               </label>
               <ContactAutocomplete
@@ -645,8 +895,8 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           )}
 
           {showBcc && (
-            <div style={composeStyles.fieldRow}>
-              <label id="compose-bcc-label" htmlFor="compose-bcc-input" style={composeStyles.fieldLabel}>
+            <div className="compose-field-row">
+              <label id="compose-bcc-label" htmlFor="compose-bcc-input" className="compose-field-label">
                 {t("compose.bcc", "Bcc")}
               </label>
               <ContactAutocomplete
@@ -664,8 +914,8 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           )}
 
           {/* Subject */}
-          <div style={composeStyles.fieldRow}>
-            <label htmlFor="compose-subject" style={composeStyles.fieldLabel}>
+          <div className="compose-field-row">
+            <label htmlFor="compose-subject" className="compose-field-label">
               {t("compose.subject", "Subject")}
             </label>
               <input
@@ -677,7 +927,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                 }}
                 placeholder=""
                 autoComplete="off"
-                style={{ flex: 1, padding: "8px 0", border: "none", backgroundColor: "transparent", fontSize: "13px", color: "var(--color-text-primary)" }}
+                className="compose-field-control"
               />
           </div>
 
@@ -685,20 +935,16 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           <div className="compose-editor-toolbar-row">
             <div className="compose-toolbar-tools">
               <div className="compose-toolbar-actions">
-                <button
-                  type="button"
+                <IconButton
                   onClick={() => attachInputRef.current?.click()}
-                  title={t("compose.attach", "Attach file")}
-                  aria-label={t("compose.attach", "Attach file")}
-                  className="compose-toolbar-icon-button"
-                >
-                  <Paperclip size={13} />
-                </button>
+                  label={t("compose.attach", "Attach file")}
+                  icon={<Paperclip size={14} />}
+                />
                 <input
                   ref={attachInputRef}
                   type="file"
                   multiple
-                  style={{ position: "absolute", width: 1, height: 1, padding: 0, margin: -1, overflow: "hidden", clip: "rect(0,0,0,0)", border: 0 }}
+                  className="sr-only"
                   tabIndex={-1}
                   aria-hidden="true"
                   onChange={(e) => {
@@ -713,46 +959,44 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                     e.target.value = "";
                   }}
                 />
-                <div style={{ position: "relative" }}>
-                  <button
-                    type="button"
-                    onClick={() => { void refreshTemplates(); setShowTemplates((v) => !v); }}
-                    aria-haspopup="listbox"
-                    aria-expanded={showTemplates}
-                    aria-label={t("compose.templates", "Templates")}
-                    title={t("compose.templates", "Templates")}
-                    className={`compose-toolbar-icon-button${showTemplates ? " is-active" : ""}`}
-                  >
-                    <BookTemplate size={13} />
-                  </button>
-                  {showTemplates && (
-                    <div className="scroll-region compose-template-scroll" style={{
-                      position: "absolute", top: "100%", left: 0, zIndex: 100,
-                      backgroundColor: "var(--color-bg)", border: "1px solid var(--color-border)",
-                      borderRadius: "8px", boxShadow: "0 8px 24px rgba(0,0,0,0.12)",
-                      minWidth: "220px", maxHeight: "300px", overflowY: "auto",
-                    }}>
-                      <div style={{ padding: "8px", borderBottom: "1px solid var(--color-border)", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-                        <span id="compose-templates-label" style={{ fontSize: "12px", fontWeight: 600 }}>{t("compose.templates", "Templates")}</span>
-                        <button
-                          type="button"
-                          onClick={() => { setShowSaveTemplate(true); setShowTemplates(false); }}
-                          style={{ fontSize: "11px", border: "none", background: "none", cursor: "pointer", color: "var(--color-accent)" }}
-                        >
-                          {t("compose.saveAsTemplate", "Save current")}
-                        </button>
-                      </div>
-                      {templates.length === 0 ? (
-                        <div style={{ padding: "16px", textAlign: "center", fontSize: "12px", color: "var(--color-text-secondary)" }}>
-                          {t("compose.noTemplates", "No templates saved")}
-                        </div>
-                      ) : (
-                        <ul
-                          role="listbox"
-                          aria-labelledby="compose-templates-label"
-                          style={{ listStyle: "none", margin: 0, padding: 0 }}
-                        >
-                          {templates.map((tpl) => {
+                <IconButton
+                  ref={templatesButtonRef}
+                  onClick={() => { void refreshTemplates(); setShowTemplates((v) => !v); }}
+                  aria-haspopup="listbox"
+                  aria-expanded={showTemplates}
+                  label={t("compose.templates", "Templates")}
+                  icon={<BookTemplate size={14} />}
+                />
+                <Popover
+                  open={showTemplates}
+                  onClose={() => setShowTemplates(false)}
+                  anchorRef={templatesButtonRef}
+                  placement="bottom-start"
+                  aria-labelledby="compose-templates-label"
+                  className="menu compose-template-menu"
+                >
+                  <div className="compose-template-menu__header">
+                    <span id="compose-templates-label" className="menu-label compose-template-menu__title">{t("compose.templates", "Templates")}</span>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => { setShowSaveTemplate(true); setShowTemplates(false); }}
+                    >
+                      {t("compose.saveAsTemplate", "Save current")}
+                    </Button>
+                  </div>
+                  <div className="menu-separator" />
+                  {templates.length === 0 ? (
+                    <div className="compose-template-menu__empty">
+                      {t("compose.noTemplates", "No templates saved")}
+                    </div>
+                  ) : (
+                    <ul
+                      role="listbox"
+                      aria-labelledby="compose-templates-label"
+                      className="compose-template-menu__list"
+                    >
+                      {templates.map((tpl) => {
                             const applyTemplate = () => {
                               subjectRef.current = tpl.subject;
                               setSubject(tpl.subject);
@@ -773,44 +1017,41 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                                     applyTemplate();
                                   }
                                 }}
-                                style={{
-                                  display: "flex", alignItems: "center", padding: "8px",
-                                  borderBottom: "1px solid var(--color-border)", cursor: "pointer",
-                                  fontSize: "12px",
-                                }}
+                                className="menu-item compose-template-item"
                               >
-                                <div style={{ flex: 1, overflow: "hidden" }}>
-                                  <div style={{ fontWeight: 500 }}>{tpl.name}</div>
-                                  <div style={{ color: "var(--color-text-secondary)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>{tpl.subject}</div>
+                                <div className="compose-template-item__text">
+                                  <div className="compose-template-item__name">{tpl.name}</div>
+                                  <div className="compose-template-item__subject">{tpl.subject}</div>
                                 </div>
-                                <button
-                                  type="button"
+                                <IconButton
+                                  variant="danger"
+                                  onKeyDown={(e) => e.stopPropagation()}
                                   onClick={async (e) => {
                                     e.stopPropagation();
                                     const confirmed = await useConfirmStore.getState().confirm({
                                       title: t("compose.deleteTemplate", "Delete template"),
-                                      message: t("compose.deleteTemplate", "Delete template") + ` "${tpl.name}"?`,
+                                      message: t("compose.deleteTemplateConfirm", "Delete template \"{{name}}\"?", { name: tpl.name }),
+                                      confirmLabel: t("common.delete", "Delete"),
                                       destructive: true,
                                     });
                                     if (confirmed) {
-                                      await deleteTemplate(tpl.id);
+                                      try {
+                                        await deleteTemplate(tpl.id);
+                                      } catch (err) {
+                                        toastError(err);
+                                      }
                                       void refreshTemplates();
                                     }
                                   }}
-                                  aria-label={t("compose.deleteTemplate", "Delete template")}
-                                  title={t("compose.deleteTemplate", "Delete template")}
-                                  style={{ border: "none", background: "none", cursor: "pointer", color: "var(--color-text-secondary)", padding: "2px" }}
-                                >
-                                  <Trash2 size={12} />
-                                </button>
+                                  label={t("compose.deleteTemplateNamed", "Delete template {{name}}", { name: tpl.name })}
+                                  icon={<Trash2 size={14} />}
+                                />
                               </li>
                             );
-                          })}
-                        </ul>
-                      )}
-                    </div>
+                      })}
+                    </ul>
                   )}
-                </div>
+                </Popover>
               </div>
               <div className="compose-toolbar-divider" />
 
@@ -823,15 +1064,15 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                   <MarkdownToolbar textareaRef={textareaRef} onInsert={setRawSource} source={rawSource} />
                 )}
                 {editorMode === "html" && (
-                  <button
-                    type="button"
+                  <Button
+                    variant="ghost"
+                    size="sm"
                     onClick={() => setHtmlPreview((v) => !v)}
-                    title={htmlPreview ? t("compose.mode.hidePreview", "Hide preview") : t("compose.mode.showPreview", "Show preview")}
-                    className={`compose-toolbar-text-button${htmlPreview ? " is-active" : ""}`}
+                    pressed={htmlPreview}
+                    icon={htmlPreview ? <EyeOff size={14} /> : <Eye size={14} />}
                   >
-                    {htmlPreview ? <EyeOff size={13} /> : <Eye size={13} />}
                     {htmlPreview ? t("compose.mode.hidePreview", "Hide preview") : t("compose.mode.showPreview", "Show preview")}
-                  </button>
+                  </Button>
                 )}
               </div>
             </div>
@@ -848,24 +1089,20 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           {attachments.length > 0 && (
             <div className="compose-inline-panel">
               {attachments.map((att, i) => (
-                <div key={i} style={{
-                  display: "flex", alignItems: "center", gap: "4px",
-                  padding: "4px 8px", borderRadius: "4px",
-                  backgroundColor: "var(--color-bg-hover)", fontSize: "12px",
-                }}>
-                  <FileText size={12} />
-                  <span style={{ maxWidth: "150px", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{att.name}</span>
-                  <span style={{ color: "var(--color-text-secondary)", fontSize: "11px" }}>
+                <div key={i} className="chip chip--md compose-attachment-chip">
+                  <FileText size={12} aria-hidden="true" />
+                  <span className="compose-attachment-chip__name">{att.name}</span>
+                  <span className="compose-attachment-chip__size">
                     {att.size < 1024 * 1024 ? `${(att.size / 1024).toFixed(0)} KB` : `${(att.size / (1024 * 1024)).toFixed(1)} MB`}
                   </span>
                   <button
                     type="button"
+                    className="chip__remove"
                     onClick={() => removeAttachment(att)}
                     aria-label={t("compose.removeAttachment", "Remove attachment {{name}}", { name: att.name })}
                     title={t("compose.removeAttachment", "Remove attachment {{name}}", { name: att.name })}
-                    style={{ border: "none", background: "none", cursor: "pointer", padding: "0 2px", color: "var(--color-text-secondary)" }}
                   >
-                    <X size={12} />
+                    <X size={11} aria-hidden="true" />
                   </button>
                 </div>
               ))}
@@ -879,11 +1116,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                 type="text" value={templateName} onChange={(e) => setTemplateName(e.target.value)}
                 placeholder={t("compose.templateName", "Template name")}
                 autoFocus
-                style={{
-                  flex: 1, padding: "6px 8px", fontSize: "12px",
-                  border: "1px solid var(--color-border)", borderRadius: "4px",
-                  backgroundColor: "var(--color-bg)", color: "var(--color-text-primary)",
-                }}
+                className="input input--sm compose-template-name"
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && templateName.trim()) {
                     void handleSaveTemplate();
@@ -891,31 +1124,20 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                   if (e.key === "Escape") setShowSaveTemplate(false);
                 }}
               />
-              <button
-                type="button"
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={!templateName.trim()}
                 onClick={() => {
                   if (!templateName.trim()) return;
                   void handleSaveTemplate();
                 }}
-                style={{
-                  padding: "5px 12px", fontSize: "12px", border: "none",
-                  borderRadius: "4px", backgroundColor: "var(--color-accent)",
-                  color: "#fff", cursor: "pointer",
-                }}
               >
                 {t("common.save")}
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSaveTemplate(false)}
-                style={{
-                  padding: "5px 8px", fontSize: "12px", border: "1px solid var(--color-border)",
-                  borderRadius: "4px", backgroundColor: "transparent",
-                  color: "var(--color-text-secondary)", cursor: "pointer",
-                }}
-              >
+              </Button>
+              <Button size="sm" onClick={() => setShowSaveTemplate(false)}>
                 {t("common.cancel")}
-              </button>
+              </Button>
             </div>
           )}
 
@@ -960,7 +1182,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
               }
             }}
           >
-            <div className="compose-editor-surface">
+            <div className={`compose-editor-surface${quotedReplyHtml ? " compose-editor-surface--with-quote" : ""}`}>
               {editorMode === "rich" ? (
                 <EditorContent
                   editor={editor}
@@ -977,7 +1199,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                     className="compose-source-input compose-source-input--split is-code"
                   />
                   <iframe
-                    sandbox="allow-same-origin"
+                    sandbox=""
                     srcDoc={rawSource}
                     title={t("compose.mode.preview", "Preview")}
                     className="compose-html-preview"
@@ -995,28 +1217,29 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
                   className={`compose-source-input${editorMode === "html" ? " is-code" : ""}`}
                 />
               )}
+              {quotedReplyHtml && (
+                <div className="compose-quoted-reply">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    className="compose-quoted-reply-toggle"
+                    aria-expanded={showQuotedReply}
+                    onClick={() => setShowQuotedReply((value) => !value)}
+                    icon={showQuotedReply ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  >
+                    {showQuotedReply
+                      ? t("compose.hideQuotedReply", "Hide quoted message")
+                      : t("compose.showQuotedReply", "Show quoted message")}
+                  </Button>
+                  {showQuotedReply && (
+                    <div
+                      className="compose-quoted-reply-content"
+                      dangerouslySetInnerHTML={{ __html: quotedReplyHtml }}
+                    />
+                  )}
+                </div>
+              )}
             </div>
-            {quotedReplyHtml && (
-              <div className="compose-quoted-reply">
-                <button
-                  type="button"
-                  className="compose-quoted-reply-toggle"
-                  aria-expanded={showQuotedReply}
-                  onClick={() => setShowQuotedReply((value) => !value)}
-                >
-                  {showQuotedReply ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                  {showQuotedReply
-                    ? t("compose.hideQuotedReply", "Hide quoted message")
-                    : t("compose.showQuotedReply", "Show quoted message")}
-                </button>
-                {showQuotedReply && (
-                  <div
-                    className="scroll-region compose-quoted-reply-content"
-                    dangerouslySetInnerHTML={{ __html: quotedReplyHtml }}
-                  />
-                )}
-              </div>
-            )}
             {isDragging && (
               <div className="compose-drop-overlay">
                 <Paperclip size={20} />
@@ -1046,6 +1269,7 @@ function ComposeViewInner({ accounts, accountsLoaded }: { accounts: Account[]; a
           onConfirm={() => { void handleDiscard(); }}
         />
       )}
+      </div>
     </div>
   );
 }

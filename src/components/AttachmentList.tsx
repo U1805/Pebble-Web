@@ -1,12 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { listen } from "@tauri-apps/api/event";
-import { Download, Loader, Check } from "lucide-react";
+import { Download, Check } from "lucide-react";
 import { listAttachments, downloadAttachment } from "@/lib/api";
 import type { Attachment } from "@/lib/api";
 import { sanitizeFilename } from "@/lib/sanitizeFilename";
 import { attachmentVisual } from "./attachmentVisual";
 import { useToastStore } from "@/stores/toast.store";
+import { canPreviewAttachment, saveAllAttachments, type AttachmentSaveResult } from "@/lib/attachments-api";
+import AttachmentPreview from "./AttachmentPreview";
+import Button from "./ui/Button";
+import IconButton from "./ui/IconButton";
+import { describeError } from "@/lib/extractErrorMessage";
 
 interface Props {
   messageId: string;
@@ -18,22 +23,37 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+/** Raw backend reason (localised kind titles are too generic here), or null. */
 function getErrorMessage(err: unknown): string | null {
-  if (typeof err === "string") return err;
-  if (!err || typeof err !== "object") return null;
-  const record = err as Record<string, unknown>;
-  if (typeof record.message === "string") return record.message;
-  if (typeof record.error === "string") return record.error;
-  return null;
+  if (err && typeof err === "object" && !("message" in err) && typeof (err as { error?: unknown }).error === "string") {
+    return (err as { error: string }).error;
+  }
+  return describeError(err).detail || null;
 }
 
 export default function AttachmentList({ messageId }: Props) {
+  return <MessageAttachments key={messageId} messageId={messageId} />;
+}
+
+function MessageAttachments({ messageId }: Props) {
   const { t } = useTranslation();
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [loading, setLoading] = useState(true);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const [downloadedPaths, setDownloadedPaths] = useState<Record<string, string>>({});
   const [downloadProgress, setDownloadProgress] = useState<Record<string, number>>({});
+  const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+  const [savingAll, setSavingAll] = useState(false);
+  const [saveResults, setSaveResults] = useState<AttachmentSaveResult[] | null>(null);
+  const [loadError, setLoadError] = useState(false);
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const activeMessage = useRef(messageId);
+  activeMessage.current = messageId;
+  const previewable = attachments.filter((attachment) => canPreviewAttachment(attachment.mime_type));
+  useEffect(() => {
+    activeMessage.current = messageId;
+    return () => { activeMessage.current = ""; };
+  }, [messageId]);
 
   // Listen for download progress events
   useEffect(() => {
@@ -45,12 +65,14 @@ export default function AttachmentList({ messageId }: Props) {
         setDownloadProgress((prev) => ({ ...prev, [attachment_id]: pct }));
       },
     );
-    return () => { unlisten.then((fn) => fn()); };
+    return () => { void unlisten.then((fn) => fn()).catch(() => {}); };
   }, []);
 
   useEffect(() => {
     let cancelled = false;
     setLoading(true);
+    setAttachments([]); setLoadError(false); setPreviewIndex(null); setSaveResults(null);
+    setDownloadedPaths({}); setDownloadProgress({}); setDownloadingId(null); setSavingAll(false);
 
     listAttachments(messageId)
       .then((list) => {
@@ -59,7 +81,7 @@ export default function AttachmentList({ messageId }: Props) {
         }
       })
       .catch(() => {
-        if (!cancelled) setAttachments([]);
+        if (!cancelled) { setAttachments([]); setLoadError(true); }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -68,9 +90,10 @@ export default function AttachmentList({ messageId }: Props) {
     return () => {
       cancelled = true;
     };
-  }, [messageId]);
+  }, [messageId, loadAttempt]);
 
   async function handleDownload(attachment: Attachment) {
+    const currentMessage = messageId;
     setDownloadingId(attachment.id);
     try {
       const { downloadDir } = await import("@tauri-apps/api/path");
@@ -78,10 +101,10 @@ export default function AttachmentList({ messageId }: Props) {
       const safeName = sanitizeFilename(attachment.filename);
       const savePath = `${dir}/${safeName}`;
       const downloadedPath = await downloadAttachment(attachment.id, savePath);
+      if (activeMessage.current !== currentMessage) return;
       setDownloadedPaths((prev) => ({ ...prev, [attachment.id]: downloadedPath }));
       setDownloadProgress((prev) => { const next = { ...prev }; delete next[attachment.id]; return next; });
     } catch (err) {
-      console.error("Failed to download attachment:", err);
       const reason = getErrorMessage(err);
       useToastStore.getState().addToast({
         message: reason
@@ -90,75 +113,88 @@ export default function AttachmentList({ messageId }: Props) {
         type: "error",
       });
     } finally {
-      setDownloadingId(null);
+      if (activeMessage.current === currentMessage) setDownloadingId(null);
     }
   }
 
-  if (loading) return null;
+  async function handleSaveAll() {
+    const currentMessage = messageId;
+    setSavingAll(true); setSaveResults(null);
+    try {
+      const results = await saveAllAttachments(currentMessage);
+      if (activeMessage.current !== currentMessage || results === null) return;
+      setSaveResults(results);
+      setDownloadedPaths((previous) => ({ ...previous, ...Object.fromEntries(results.filter((result) => result.saved_path).map((result) => [result.attachment_id, result.saved_path!])) }));
+    } catch (error) {
+      useToastStore.getState().addToast({ message: t("attachmentViewer.saveFailed", { reason: getErrorMessage(error) ?? "" }), type: "error" });
+    } finally {
+      if (activeMessage.current === currentMessage) { setSavingAll(false); setDownloadProgress({}); }
+    }
+  }
+
+  if (loading) return <p role="status" className="attachment-section attachment-section__status">{t("attachmentViewer.loadingAttachments")}</p>;
+  if (loadError) return <div role="alert" className="attachment-section attachment-section__status">{t("attachmentViewer.listFailed")} <Button size="sm" variant="secondary" onClick={() => setLoadAttempt((value) => value + 1)}>{t("attachmentViewer.retry")}</Button></div>;
   if (attachments.length === 0) return null;
 
   return (
-    <div
-      style={{
-        padding: "12px 16px",
-        borderTop: "1px solid var(--color-border)",
-        backgroundColor: "var(--color-bg)",
-      }}
-    >
-      <div
-        style={{
-          fontSize: "12px",
-          fontWeight: "600",
-          color: "var(--color-text-secondary)",
-          marginBottom: "8px",
-          textTransform: "uppercase",
-          letterSpacing: "0.5px",
-        }}
-      >
-        {t("attachments.title")} ({attachments.length})
+    <div className="attachment-section">
+      <div className="attachment-list-heading">
+        <div className="attachment-list-title">
+          {t("attachments.title")} <span className="attachment-list-count">{attachments.length}</span>
+        </div>
+        <Button size="sm" variant="ghost" onClick={handleSaveAll} disabled={savingAll || downloadingId !== null}>
+          {t(savingAll ? "attachmentViewer.savingAll" : "attachmentViewer.saveAll")}
+        </Button>
       </div>
       <div className="attachment-list">
         {attachments.map((attachment) => {
           const { Icon, color } = attachmentVisual(attachment.mime_type, attachment.filename);
-          const isDownloading = downloadingId === attachment.id;
+          const isDownloading = downloadingId === attachment.id || (savingAll && downloadProgress[attachment.id] != null && downloadProgress[attachment.id] < 100);
+          const downloadedPath = downloadedPaths[attachment.id];
 
           return (
             <div key={attachment.id} className="attachment-card">
-              <div className="attachment-icon-tile" style={{ backgroundColor: `${color}1f` }}>
-                <Icon size={17} color={color} />
+              <div className="attachment-icon-tile">
+                <Icon size={16} color={color} />
               </div>
-              <div style={{ flex: 1, minWidth: 0 }}>
+              <div className="attachment-card__text">
                 <div className="attachment-name" title={attachment.filename}>
-                  {attachment.filename}
+                  {canPreviewAttachment(attachment.mime_type) ? (
+                    <Button
+                      variant="link"
+                      className="attachment-open-preview"
+                      onClick={() => setPreviewIndex(previewable.findIndex((item) => item.id === attachment.id))}
+                      aria-label={t("attachmentViewer.previewNamed", { name: attachment.filename })}
+                    >
+                      {attachment.filename}
+                    </Button>
+                  ) : attachment.filename}
                 </div>
                 <div className="attachment-meta">{formatFileSize(attachment.size)}</div>
               </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0 }}>
+              <div className="attachment-card__actions">
                 {isDownloading && downloadProgress[attachment.id] != null && (
-                  <span style={{ fontSize: "10px", color: "var(--color-accent)", minWidth: "28px", textAlign: "right" }}>
-                    {downloadProgress[attachment.id]}%
-                  </span>
+                  <span className="attachment-progress">{downloadProgress[attachment.id]}%</span>
                 )}
-                <button
-                  onClick={() => handleDownload(attachment)}
-                  disabled={isDownloading}
-                  aria-label={t("attachments.download") + ": " + attachment.filename}
-                  title={isDownloading ? t("attachments.downloading") : downloadedPaths[attachment.id] ? downloadedPaths[attachment.id] : t("attachments.download")}
+                <IconButton
                   className="attachment-download"
-                >
-                  {isDownloading ? (
-                    <Loader size={14} className="spinner" />
-                  ) : downloadedPaths[attachment.id] ? (
-                    <Check size={14} style={{ color: "var(--color-accent)" }} />
-                  ) : (
-                    <Download size={14} />
-                  )}
-                </button>
+                  label={t("attachments.downloadNamed", { name: attachment.filename })}
+                  tooltip={isDownloading ? t("attachments.downloading") : downloadedPath ? downloadedPath : t("attachments.download")}
+                  disabled={downloadingId !== null || savingAll}
+                  loading={isDownloading}
+                  onClick={() => handleDownload(attachment)}
+                  icon={downloadedPath ? <Check size={14} className="attachment-download__done" /> : <Download size={14} />}
+                />
               </div>
             </div>
           );
         })}
       </div>
+      {saveResults && <div className="attachment-save-results" role="status">
+        <p>{t("attachmentViewer.saveSummary", { saved: saveResults.filter((result) => result.saved_path).length, failed: saveResults.filter((result) => result.error).length })}</p>
+        <ul>{saveResults.map((result) => <li key={result.attachment_id}>{result.filename}: {result.saved_path ?? result.error}</li>)}</ul>
+      </div>}
+      {previewIndex !== null && previewable[previewIndex] && <AttachmentPreview attachments={previewable} index={previewIndex} onNavigate={setPreviewIndex} onClose={() => setPreviewIndex(null)} onDownload={handleDownload} downloading={downloadingId !== null || savingAll} />}
     </div>
   );
 }

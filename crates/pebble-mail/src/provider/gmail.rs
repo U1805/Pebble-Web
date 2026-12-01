@@ -1,3 +1,6 @@
+#[path = "gmail_folders.rs"]
+mod folder_management;
+
 use std::sync::RwLock;
 
 use async_trait::async_trait;
@@ -166,6 +169,8 @@ pub struct GmailFetchedMessage {
     pub message: Message,
     pub visible_label_ids: Vec<String>,
     pub attachments: Vec<AttachmentData>,
+    /// Bulk / auto-reply headers and Gmail category labels.
+    pub signals: pebble_core::MailSignals,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -277,6 +282,8 @@ impl GmailProvider {
         url: &str,
         body: &T,
     ) -> Result<reqwest::Response> {
+        #[cfg(test)]
+        let url = self.test_request_url(url);
         self.client
             .post(url)
             .bearer_auth(self.token())
@@ -417,10 +424,28 @@ impl GmailProvider {
             Vec::new()
         };
 
+        let header_signals = gm
+            .payload
+            .as_ref()
+            .and_then(|payload| payload.headers.as_ref())
+            .map(|headers| {
+                pebble_core::MailSignals::from_headers(
+                    headers.iter().map(|h| (h.name.as_str(), h.value.as_str())),
+                )
+            })
+            .unwrap_or_default();
+        let label_signals = pebble_core::MailSignals::from_gmail_labels(
+            gm.label_ids
+                .as_deref()
+                .unwrap_or(&[])
+                .iter()
+                .map(String::as_str),
+        );
         Ok(GmailFetchedMessage {
             message: Self::gmail_message_to_message(&gm, account_id),
             visible_label_ids,
             attachments,
+            signals: header_signals.merge(label_signals),
         })
     }
 
@@ -809,11 +834,20 @@ impl FolderProvider for GmailProvider {
             .await
             .map_err(|e| PebbleError::Network(format!("Failed to parse labels: {e}")))?;
         let labels = label_list.labels.unwrap_or_default();
-        Ok(labels
+        let mut folders: Vec<Folder> = labels
             .iter()
             .filter(|l| !is_hidden_gmail_label(&l.id))
             .map(gmail_label_to_folder)
-            .collect())
+            .collect();
+        for folder in &mut folders {
+            folder.parent_id = folder.name.rsplit_once('/').and_then(|(parent, _)| {
+                labels
+                    .iter()
+                    .find(|l| l.name == parent)
+                    .map(|l| l.id.clone())
+            });
+        }
+        Ok(folders)
     }
 
     async fn move_message(&self, remote_id: &str, to_folder_id: &str) -> Result<String> {
@@ -948,16 +982,6 @@ impl DraftProvider for GmailProvider {
             .map_err(|e| PebbleError::Network(format!("Failed to list drafts: {e}")))?;
         // Each draft requires an individual fetch for full content
         Ok(vec![])
-    }
-}
-
-impl MailProvider for GmailProvider {
-    fn as_label_provider(&self) -> Option<&dyn LabelProvider> {
-        Some(self)
-    }
-
-    fn as_draft_provider(&self) -> Option<&dyn DraftProvider> {
-        Some(self)
     }
 }
 

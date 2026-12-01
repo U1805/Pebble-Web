@@ -1,0 +1,31 @@
+/* .folder-modal is combined with .dialog-panel (src/components/ui/Dialog.tsx):
+   simple dialog spec (padding 20, gap 16); fields follow .field / .select / .input. */
+.folder-modal { width: min(420px, 100%); }
+.folder-modal form { display: flex; flex-direction: column; gap: var(--space-3); }
+/* <label>Text<select class="select"/></label> reads like .field + .field__label. */
+.folder-modal label {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  color: var(--color-text-secondary);
+  font-size: var(--font-sm);
+  font-weight: var(--weight-medium);
+  line-height: var(--leading-tight);
+}
+.folder-modal p {
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--font-sm);
+  line-height: var(--leading-normal);
+  white-space: pre-wrap;
+}
+.folder-modal p.folder-modal-lead { color: var(--color-text-primary); font-size: var(--font-base); }
+.folder-modal [role="alert"] { color: var(--color-danger); }
+/* Same alignment as .dialog-actions. */
+.folder-modal-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: var(--space-2);
+  margin-top: var(--space-1);
+}

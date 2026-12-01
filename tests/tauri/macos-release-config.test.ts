@@ -14,7 +14,7 @@ describe("macOS release configuration", () => {
     const releaseWorkflow = readFileSync(resolve(process.cwd(), ".github", "workflows", "release.yml"), "utf8");
     const cargoVersion = cargoToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 
-    expect(packageJson.version).toBe("0.1.6");
+    expect(packageJson.version).toBe("0.2.1");
     expect(tauriConfig.version).toBe(packageJson.version);
     expect(cargoVersion).toBe(packageJson.version);
     expect(changelog).toContain(`## [${packageJson.version}] - `);
@@ -162,7 +162,7 @@ describe("macOS release configuration", () => {
 
     expect(publishIndex).toBeGreaterThan(0);
     expect(releaseWorkflow).toContain("needs: [windows, linux, macos]");
-    expect(releaseWorkflow).toContain("actions/download-artifact@v4");
+    expect(releaseWorkflow).toMatch(/actions\/download-artifact@[0-9a-f]{40} # v4/);
     expect(releaseWorkflow).toContain("merge-multiple: true");
     expect(releaseWorkflow).toContain("appimages=(release-artifacts/*.AppImage)");
     expect(releaseWorkflow).toContain("debs=(release-artifacts/*.deb)");

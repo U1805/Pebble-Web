@@ -1,4 +1,7 @@
 vi.mock("../../src/components/SenderIdentityNotice", () => ({ default: () => null }));
+vi.mock("../../src/features/compose/SendControlsStatus", () => ({ default: () => null }));
+vi.mock("../../src/features/compose/SendControlExitGuard", () => ({ default: () => null }));
+vi.mock("../../src/features/connections/PairDialog", () => ({ default: () => null }));
 import { fireEvent, render, screen } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import Layout from "../../src/app/Layout";
@@ -153,12 +156,8 @@ vi.mock("../../src/app/lazyViewPreload", () => ({
   scheduleLazyViewPreload: vi.fn(),
 }));
 
-vi.mock("../../src/stores/kanban.store", () => ({
-  useKanbanStore: {
-    getState: () => ({
-      fetchCards: vi.fn().mockResolvedValue(undefined),
-    }),
-  },
+vi.mock("../../src/hooks/queries/useKanbanCardsQuery", () => ({
+  useKanbanCardsQuery: vi.fn(() => ({ data: [] })),
 }));
 
 describe("Layout navigation", () => {
@@ -179,7 +178,8 @@ describe("Layout navigation", () => {
     fireEvent.click(screen.getByRole("button", { name: "Settings" }));
 
     expect(screen.getByRole("button", { name: "Settings" }).getAttribute("aria-current")).toBe("page");
-    expect(screen.getByText("Loading...")).toBeTruthy();
+    // Stale content is gone immediately; the spinner itself is delayed so fast loads never flash it.
     expect(screen.queryByText("Inbox panel")).toBeNull();
+    expect(await screen.findByText("Loading...")).toBeTruthy();
   });
 });

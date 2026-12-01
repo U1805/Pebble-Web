@@ -1,6 +1,6 @@
 [package]
 name = "pebble-core"
-version = "0.1.6"
+version = "0.2.1"
 edition = "2021"
 
 [dependencies]
@@ -10,6 +10,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 uuid = { workspace = true }
+ts-rs = { workspace = true }
 
 [features]
 default = []

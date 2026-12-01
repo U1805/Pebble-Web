@@ -1,0 +1,43 @@
+/* Undo-send / review banners and the schedule options row (compose). */
+.send-controls-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-2) var(--space-5);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface-sunken);
+  color: var(--color-text-primary);
+  font-size: var(--font-base);
+}
+.send-controls-banner small { color: var(--color-text-tertiary); font-size: var(--font-sm); }
+.send-controls-banner p { margin: 0; color: var(--color-danger); font-size: var(--font-sm); }
+.send-controls-options {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--color-border);
+  background: var(--color-surface-sunken);
+}
+.send-controls-options > small { flex-basis: 100%; color: var(--color-text-tertiary); font-size: var(--font-sm); text-align: right; }
+/* ScheduleTimeInput: <label class="field send-controls-time"> */
+.send-controls-time { min-width: 240px; }
+.send-controls-time .input { width: auto; }
+.send-controls-time small { color: var(--color-text-tertiary); font-size: var(--font-sm); font-weight: var(--weight-regular); line-height: var(--leading-normal); }
+/* Scheduled sends panel (standalone page and the settings section variant). */
+.send-controls-panel { box-sizing: border-box; height: 100%; overflow: auto; padding: var(--space-5) var(--space-6); color: var(--color-text-primary); }
+.send-controls-panel__body { display: flex; flex-direction: column; gap: var(--space-3); }
+.send-controls-undo { max-width: 360px; }
+.send-controls-job__head { display: flex; align-items: flex-start; gap: var(--space-3); }
+.compose-send-hint {
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--color-text-tertiary);
+  font-size: var(--font-sm);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+@media (max-width: 900px) { .compose-send-hint { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); } }

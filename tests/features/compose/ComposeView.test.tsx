@@ -9,6 +9,23 @@ import {
   deleteDraft,
   stageComposeAttachment,
 } from "../../../src/lib/api";
+import { listControlledSends, queueControlledSend, restoreControlledSend } from "../../../src/lib/send-controls-api";
+
+vi.mock("../../../src/features/notify/api", () => ({
+  useNotifySettings: () => ({ data: { defaults: { followUpDays: 3 } } }),
+}));
+vi.mock("../../../src/features/agent/api", () => ({
+  createThreadWatch: vi.fn().mockResolvedValue({}),
+  cancelSendFollowUp: vi.fn().mockResolvedValue(0),
+  deadlineInDays: (days: number) => 1_000 + days,
+}));
+vi.mock("../../../src/features/compose/ScheduledSendsView", () => ({
+  useControlledSends: () => ({ data: [], refetch: vi.fn() }),
+}));
+vi.mock("../../../src/lib/send-controls-api", () => ({
+  queueControlledSend: vi.fn(), restoreControlledSend: vi.fn(), deleteControlledSend: vi.fn().mockResolvedValue(undefined),
+  listControlledSends: vi.fn().mockResolvedValue([]),
+}));
 
 const mocks = vi.hoisted(() => ({
   mutate: vi.fn(),
@@ -23,6 +40,9 @@ const mocks = vi.hoisted(() => ({
   cancelCloseCompose: vi.fn(),
   showComposeLeaveConfirm: false,
   quotedReplyHtml: "",
+  editorMode: "rich" as "rich" | "markdown" | "html",
+  htmlPreview: false,
+  rawSource: "",
   composeDraft: null as DraftData | null,
   accountsQuery: {
     data: [{ id: "account-1", email: "me@example.com", display_name: "Me" }],
@@ -38,7 +58,7 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock("react-i18next", () => ({
-  useTranslation: () => ({ t: (_key: string, fallback?: string) => fallback ?? _key }),
+  useTranslation: () => ({ t: (_key: string, fallback?: unknown) => typeof fallback === "string" ? fallback : _key, i18n: { language: "en" } }),
 }));
 
 vi.mock("../../../src/stores/compose.store", () => ({
@@ -113,11 +133,11 @@ vi.mock("../../../src/hooks/useComposeEditor", () => ({
       getText: () => "Hello",
       commands: { setContent: vi.fn() },
     },
-    editorMode: "rich",
-    rawSource: "",
+    editorMode: mocks.editorMode,
+    rawSource: mocks.rawSource,
     setRawSource: vi.fn(),
     richTextHtml: "<p>Hello</p>",
-    htmlPreview: false,
+    htmlPreview: mocks.htmlPreview,
     setHtmlPreview: vi.fn(),
     switchMode: vi.fn(),
     textareaRef: { current: null },
@@ -161,12 +181,6 @@ vi.mock("../../../src/features/compose/ComposeToolbar", () => ({
   ),
   EditorToolbar: () => <div />,
   MarkdownToolbar: () => <div />,
-  composeStyles: {
-    backBtn: {},
-    fieldRow: {},
-    fieldLabel: {},
-    toggleBtn: {},
-  },
 }));
 
 vi.mock("@tiptap/react", () => ({
@@ -185,6 +199,7 @@ vi.mock("../../../src/stores/confirm.store", () => ({
 
 vi.mock("../../../src/stores/toast.store", () => ({
   useToastStore: { getState: () => ({ addToast: mocks.addToast }) },
+  toastError: (err: unknown) => mocks.addToast({ type: "error", message: String((err as Error)?.message ?? err) }),
 }));
 
 vi.mock("../../../src/lib/api", () => ({
@@ -241,6 +256,9 @@ describe("ComposeView", () => {
   let warnSpy: ReturnType<typeof vi.spyOn>;
 
   beforeEach(() => {
+    localStorage.setItem("pebble-undo-send-seconds", "0");
+    vi.mocked(queueControlledSend).mockReset();
+    vi.mocked(restoreControlledSend).mockReset();
     useMailStore.setState({ activeAccountId: "account-1", selectedMessageId: null,
       selectedThreadId: null, selectedMessageIds: new Set(), batchMode: false });
     queryClient.clear();
@@ -259,6 +277,9 @@ describe("ComposeView", () => {
     mocks.cancelCloseCompose.mockReset();
     mocks.showComposeLeaveConfirm = false;
     mocks.quotedReplyHtml = "";
+    mocks.editorMode = "rich";
+    mocks.htmlPreview = false;
+    mocks.rawSource = "";
     mocks.accountsQuery.data = [{ id: "account-1", email: "me@example.com", display_name: "Me" }];
     mocks.accountsQuery.isLoading = false;
     mocks.accountsQuery.isSuccess = true;
@@ -277,6 +298,213 @@ describe("ComposeView", () => {
 
   afterEach(() => {
     warnSpy.mockRestore();
+    localStorage.removeItem("pebble-undo-send-seconds");
+  });
+
+  it("uses the default pre-delivery Undo queue without invoking the normal sender or deleting drafts", async () => {
+    localStorage.removeItem("pebble-undo-send-seconds");
+    vi.mocked(queueControlledSend).mockResolvedValue({ id: "job", accountId: "account-1", subject: "Subject", dueAt: Math.floor(Date.now() / 1000) + 10, revision: 0, state: "pending", kind: "undo" });
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(queueControlledSend).toHaveBeenCalledOnce());
+    expect(queueControlledSend).toHaveBeenCalledWith(expect.objectContaining({
+      accountId: "account-1", to: ["to@example.com"], editorMode: "rich", composeMode: "new", richTextHtml: "<p>Hello</p>",
+    }), { undoSeconds: 10 }, expect.any(String));
+    await screen.findByRole("button", { name: "sendControls.undo" });
+    expect(mocks.mutate).not.toHaveBeenCalled();
+    expect(deleteDraft).not.toHaveBeenCalled();
+    expect(mocks.flushDraftSave).toHaveBeenCalledOnce();
+  });
+
+  it("Undo restores staged attachments and editable compose without deleting the saved draft", async () => {
+    localStorage.setItem("pebble-undo-send-seconds", "10");
+    vi.mocked(queueControlledSend).mockResolvedValue({ id: "job", accountId: "account-1", subject: "Subject", dueAt: Math.floor(Date.now() / 1000) + 10, revision: 0, state: "pending", kind: "undo" });
+    vi.mocked(restoreControlledSend).mockResolvedValue({ accountId: "account-1", to: ["to@example.com"], cc: [], bcc: [], subject: "Subject", bodyText: "Hello", editorMode: "rich", composeMode: "reply-all", rawSource: "", richTextHtml: "<p>Hello</p>", quotedReplyHtml: "", attachments: [{ name: "restored.txt", path: "staged/new.txt", size: 10 }] });
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.click(await screen.findByRole("button", { name: "sendControls.undo" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "Send" }).hasAttribute("disabled")).toBe(false));
+    expect(screen.getByText("restored.txt")).toBeTruthy();
+    expect(deleteDraft).not.toHaveBeenCalled();
+    expect(mocks.resumeDraftSaves).toHaveBeenCalledOnce();
+    expect(mocks.closeCompose).not.toHaveBeenCalled();
+  });
+
+  it("does not claim cancellation succeeded when the worker already claimed the send", async () => {
+    localStorage.setItem("pebble-undo-send-seconds", "10");
+    vi.mocked(queueControlledSend).mockResolvedValue({ id: "job", accountId: "account-1", subject: "Subject", dueAt: Math.floor(Date.now() / 1000) + 10, revision: 0, state: "pending", kind: "undo" });
+    vi.mocked(restoreControlledSend).mockRejectedValue(new Error("already in flight"));
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    fireEvent.click(await screen.findByRole("button", { name: "sendControls.undo" }));
+    await waitFor(() => expect(screen.getAllByRole("alert").length).toBeGreaterThan(0));
+    expect(mocks.resumeDraftSaves).not.toHaveBeenCalled();
+    expect(deleteDraft).not.toHaveBeenCalled();
+  });
+
+  it("keeps an IPC-lost queue request id stable rather than creating a duplicate on retry", async () => {
+    localStorage.setItem("pebble-undo-send-seconds", "10");
+    vi.mocked(queueControlledSend).mockRejectedValue(new Error("IPC reply lost"));
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(mocks.resumeDraftSaves).toHaveBeenCalledOnce());
+    const requestId = vi.mocked(queueControlledSend).mock.calls[0][2];
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(queueControlledSend).toHaveBeenCalledTimes(2));
+    expect(vi.mocked(queueControlledSend).mock.calls[1][2]).toBe(requestId);
+    expect(mocks.mutate).not.toHaveBeenCalled();
+  });
+
+  it("follows up on the queued send when asked to", async () => {
+    localStorage.removeItem("pebble-undo-send-seconds");
+    const { createThreadWatch } = await import("../../../src/features/agent/api");
+    vi.mocked(createThreadWatch).mockClear();
+    vi.mocked(queueControlledSend).mockResolvedValue({ id: "job", accountId: "account-1", subject: "Subject", dueAt: Math.floor(Date.now() / 1000) + 10, revision: 0, state: "pending", kind: "undo" });
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "agent.composeFollowUp" }));
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(createThreadWatch).toHaveBeenCalledOnce());
+    const requestId = vi.mocked(queueControlledSend).mock.calls.at(-1)![2];
+    expect(createThreadWatch).toHaveBeenCalledWith(expect.objectContaining({
+      accountId: "account-1", participants: ["to@example.com"], deadline: 1_003, anchor: `send:${requestId}`,
+    }));
+  });
+
+  it("does not follow up unless asked", async () => {
+    localStorage.removeItem("pebble-undo-send-seconds");
+    const { createThreadWatch } = await import("../../../src/features/agent/api");
+    vi.mocked(createThreadWatch).mockClear();
+    vi.mocked(queueControlledSend).mockResolvedValue({ id: "job", accountId: "account-1", subject: "Subject", dueAt: Math.floor(Date.now() / 1000) + 10, revision: 0, state: "pending", kind: "undo" });
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(queueControlledSend).toHaveBeenCalled());
+    expect(createThreadWatch).not.toHaveBeenCalled();
+  });
+
+  it("places schedule next to send as the secondary action", () => {
+    render(<ComposeView />);
+
+    const schedule = screen.getByRole("button", { name: "sendControls.schedule" }) as HTMLButtonElement;
+    const send = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+
+    expect(schedule.parentElement).toBe(send.parentElement);
+    expect(schedule.getAttribute("aria-expanded")).toBe("false");
+    expect(send.className).toContain("btn--primary");
+    expect(schedule.className).toContain("btn--secondary");
+  });
+
+  it("explains why send is disabled", () => {
+    mocks.recipients.to = [];
+    render(<ComposeView />);
+
+    const send = screen.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    expect(send.disabled).toBe(true);
+    const reasonId = send.getAttribute("aria-describedby");
+    expect(reasonId).toBeTruthy();
+    expect(document.getElementById(reasonId!)?.textContent).toBe("Add a recipient");
+  });
+
+  it("sends with Cmd/Ctrl+Enter from inside the form", async () => {
+    render(<ComposeView />);
+
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Subject" }), { key: "Enter", metaKey: true });
+
+    await waitFor(() => expect(mocks.mutate).toHaveBeenCalledOnce());
+  });
+
+  it("does not send with Cmd/Ctrl+Enter while send is unavailable and says why", async () => {
+    mocks.recipients.to = [];
+    render(<ComposeView />);
+
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Subject" }), { key: "Enter", ctrlKey: true });
+
+    expect(await screen.findByRole("alert")).toHaveProperty("textContent", "Add a recipient");
+    expect(mocks.mutate).not.toHaveBeenCalled();
+  });
+
+  it("focuses the To field when composing a new message", async () => {
+    mocks.recipients.to = [];
+    render(<ComposeView />);
+
+    await waitFor(() => expect(document.activeElement).toBe(screen.getByRole("combobox", { name: "To" })));
+  });
+
+  it("keeps a send failure visible until dismissed", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      mocks.mutate.mockImplementation((_args, options: { onError: (error: unknown) => void }) => {
+        options.onError({ kind: "Network", message: "connection reset" });
+      });
+      render(<ComposeView />);
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      const alert = await screen.findByRole("alert");
+      act(() => { vi.advanceTimersByTime(30_000); });
+      expect(alert.isConnected).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+      expect(screen.queryByRole("alert")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("counts replies to a scheduled send from when it goes out", async () => {
+    const { createThreadWatch } = await import("../../../src/features/agent/api");
+    vi.mocked(createThreadWatch).mockClear();
+    const due = new Date(Date.now() + 86400000);
+    const value = `${due.getFullYear()}-${String(due.getMonth()+1).padStart(2,"0")}-${String(due.getDate()).padStart(2,"0")}T12:30`;
+    const dueAt = new Date(value).getTime() / 1000;
+    vi.mocked(queueControlledSend).mockResolvedValue({ id: "job", accountId: "account-1", subject: "Subject", dueAt, revision: 0, state: "pending", kind: "scheduled" });
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "agent.composeFollowUp" }));
+    fireEvent.click(screen.getByRole("button", { name: "sendControls.schedule" }));
+    fireEvent.change(document.querySelector('input[type="datetime-local"]')!, { target: { value } });
+    fireEvent.click(screen.getAllByRole("button", { name: "sendControls.schedule" })[1]);
+    await waitFor(() => expect(createThreadWatch).toHaveBeenCalledOnce());
+    expect(createThreadWatch).toHaveBeenCalledWith(expect.objectContaining({ startsAt: dueAt }));
+  });
+
+  it("persists the chosen local schedule with durable source ownership before closing", async () => {
+    const due = new Date(Date.now() + 86400000);
+    const value = `${due.getFullYear()}-${String(due.getMonth()+1).padStart(2,"0")}-${String(due.getDate()).padStart(2,"0")}T12:30`;
+    const dueAt = new Date(value).getTime() / 1000;
+    vi.mocked(queueControlledSend).mockResolvedValue({ id: "job", accountId: "account-1", subject: "Subject", dueAt, revision: 0, state: "pending", kind: "scheduled" });
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "sendControls.schedule" }));
+    fireEvent.change(document.querySelector('input[type="datetime-local"]')!, { target: { value } });
+    fireEvent.click(screen.getAllByRole("button", { name: "sendControls.schedule" })[1]);
+    await waitFor(() => expect(mocks.closeCompose).toHaveBeenCalledOnce());
+    expect(queueControlledSend).toHaveBeenCalledWith(expect.objectContaining({ editorMode: "rich", bodyText: "Hello" }), { dueAt }, expect.any(String));
+    expect(deleteDraft).not.toHaveBeenCalled();
+    expect(mocks.mutate).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original inert while an IPC-lost queue reply cannot be reconciled", async () => {
+    localStorage.setItem("pebble-undo-send-seconds", "10");
+    vi.mocked(queueControlledSend).mockRejectedValueOnce(new Error("IPC reply lost"));
+    vi.mocked(listControlledSends).mockRejectedValueOnce(new Error("offline"));
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByText("sendControls.queueReplyUnknown");
+    // In-flight sends keep the button focusable but inert (aria-disabled + aria-busy).
+    expect(screen.getByRole("button", { name: "Sending..." }).getAttribute("aria-disabled")).toBe("true");
+    expect(mocks.resumeDraftSaves).not.toHaveBeenCalled();
+    expect(mocks.mutate).not.toHaveBeenCalled();
+    expect(deleteDraft).not.toHaveBeenCalled();
+  });
+
+  it("reconciles a lost reply to the queued job while preserving source draft ownership", async () => {
+    localStorage.setItem("pebble-undo-send-seconds", "10");
+    vi.mocked(queueControlledSend).mockImplementationOnce(async (_snapshot, _options, id) => {
+      vi.mocked(listControlledSends).mockResolvedValueOnce([{ id, accountId: "account-1", subject: "Subject", dueAt: Math.floor(Date.now()/1000)+10, revision:0, state:"pending", kind:"undo" }]);
+      throw new Error("IPC reply lost");
+    });
+    render(<ComposeView />);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await screen.findByRole("button", { name: "sendControls.undo" });
+    expect(queueControlledSend).toHaveBeenCalledOnce();
+    expect(mocks.resumeDraftSaves).not.toHaveBeenCalled();
+    expect(mocks.mutate).not.toHaveBeenCalled();
+    expect(deleteDraft).not.toHaveBeenCalled();
   });
 
   it("shows a user-visible error when sent draft cleanup fails", async () => {
@@ -304,7 +532,7 @@ describe("ComposeView", () => {
     fireEvent.click(sendButton);
 
     expect(mocks.mutate).toHaveBeenCalledOnce();
-    expect(sendButton.disabled).toBe(true);
+    expect(sendButton.getAttribute("aria-disabled")).toBe("true");
 
     await act(async () => pendingDeletion.resolve());
     await waitFor(() => expect(mocks.closeCompose).toHaveBeenCalledOnce());
@@ -405,17 +633,34 @@ describe("ComposeView", () => {
     ));
   });
 
-  it("keeps quoted replies collapsed until the user expands them", () => {
+  it("renders the HTML source preview in a fully sandboxed iframe", () => {
+    mocks.editorMode = "html";
+    mocks.htmlPreview = true;
+    mocks.rawSource = "<p>Preview</p>";
+
+    render(<ComposeView />);
+
+    const iframe = document.querySelector("iframe.compose-html-preview");
+    expect(iframe).not.toBeNull();
+    expect(iframe!.hasAttribute("sandbox")).toBe(true);
+    expect(iframe!.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    expect(iframe!.getAttribute("sandbox")).not.toContain("allow-scripts");
+  });
+
+  it("shows quoted replies inline by default and lets the user collapse them", () => {
     mocks.quotedReplyHtml = "<blockquote><p>Original message body</p></blockquote>";
 
     render(<ComposeView />);
 
-    expect(screen.getByRole("button", { name: "Show quoted message" })).toBeTruthy();
+    const quotedBody = screen.getByText("Original message body");
+    expect(quotedBody).toBeTruthy();
+    expect(document.querySelector(".compose-editor-surface")?.contains(quotedBody)).toBe(true);
+    expect(screen.getByRole("button", { name: "Hide quoted message" })).toBeTruthy();
+
+    fireEvent.click(screen.getByRole("button", { name: "Hide quoted message" }));
+
     expect(screen.queryByText("Original message body")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Show quoted message" }));
-
-    expect(screen.getByText("Original message body")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Show quoted message" })).toBeTruthy();
   });
 
   it("uses the first attached filename as an empty subject", async () => {

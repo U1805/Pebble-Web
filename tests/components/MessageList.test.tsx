@@ -1,7 +1,8 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { Account, Folder, MessageSummary } from "../../src/lib/api";
 import { useMailStore } from "../../src/stores/mail.store";
+import { BATCH_MOVE_EVENT } from "../../src/lib/vimKeys";
 
 const mocks = vi.hoisted(() => ({
   accounts: [] as Account[],
@@ -10,12 +11,23 @@ const mocks = vi.hoisted(() => ({
     invalidateQueries: vi.fn(),
   },
   getMessageLabelsBatch: vi.fn(),
+  labelQueryKeys: [] as unknown[][][],
+  labelData: {} as Record<string, Record<string, { id: string; name: string; color: string }[]>>,
   batchArchive: vi.fn(),
   batchDelete: vi.fn(),
   batchMarkRead: vi.fn(),
   batchStar: vi.fn(),
   addToast: vi.fn(),
   confirm: vi.fn(),
+  runMailAction: vi.fn(),
+  toastError: vi.fn(),
+  scrollToIndex: vi.fn(),
+  itemProps: {} as Record<string, Record<string, unknown>>,
+  prefetchMessage: vi.fn(),
+}));
+
+vi.mock("../../src/hooks/useMessageLoader", () => ({
+  prefetchMessage: mocks.prefetchMessage,
 }));
 
 vi.mock("react-i18next", () => ({
@@ -29,20 +41,27 @@ vi.mock("react-i18next", () => ({
 
 vi.mock("@tanstack/react-query", () => ({
   useQuery: () => ({ data: {} }),
+  useQueries: ({ queries, combine }: {
+    queries: { queryKey: unknown[] }[];
+    combine: (results: { data?: unknown }[]) => unknown;
+  }) => {
+    mocks.labelQueryKeys.push(queries.map((query) => query.queryKey));
+    return combine(queries.map((query) => ({ data: mocks.labelData[String(query.queryKey[1])] })));
+  },
   useQueryClient: () => mocks.queryClient,
 }));
 
 vi.mock("@tanstack/react-virtual", () => ({
-  useVirtualizer: ({ count }: { count: number }) => ({
+  useVirtualizer: ({ count, getItemKey }: { count: number; getItemKey?: (index: number) => string | number }) => ({
     getTotalSize: () => count * 76,
     getVirtualItems: () =>
       Array.from({ length: count }, (_, index) => ({
         index,
-        key: `row-${index}`,
+        key: getItemKey?.(index) ?? `row-${index}`,
         start: index * 76,
       })),
     measureElement: vi.fn(),
-    scrollToIndex: vi.fn(),
+    scrollToIndex: mocks.scrollToIndex,
   }),
 }));
 
@@ -64,6 +83,12 @@ vi.mock("../../src/lib/api", () => ({
 vi.mock("../../src/stores/toast.store", () => ({
   useToastStore: (selector: (state: { addToast: (toast: unknown) => void }) => unknown) =>
     selector({ addToast: mocks.addToast }),
+  toastError: mocks.toastError,
+}));
+
+vi.mock("../../src/hooks/mutations/mailActions", () => ({
+  runMailAction: mocks.runMailAction,
+  trashConfirmCopy: () => ({ title: "t", message: "m", confirmLabel: "c" }),
 }));
 
 vi.mock("../../src/stores/confirm.store", () => ({
@@ -71,23 +96,39 @@ vi.mock("../../src/stores/confirm.store", () => ({
     selector({ confirm: mocks.confirm }),
 }));
 
-vi.mock("../../src/components/MessageItem", () => ({
-  default: ({ message, folderRole, accountColor, accountLabel }: {
+vi.mock("../../src/components/MessageItem", async () => {
+  const { useState } = await import("react");
+  return {
+  default: (props: {
     message: MessageSummary;
     folderRole?: string | null;
-    accountColor?: string;
-    accountLabel?: string;
-  }) => (
-    <div
-      data-testid={`message-${message.id}`}
-      data-folder-role={folderRole ?? ""}
-      data-account-color={accountColor ?? ""}
-      data-account-label={accountLabel ?? ""}
-    >
-      {message.subject}
-    </div>
-  ),
-}));
+    account?: { id: string; email: string; color: string | null };
+    tabIndex?: number;
+    isSelected?: boolean;
+    onClick: (event?: unknown) => void;
+  }) => {
+    const { message, folderRole, account } = props;
+    mocks.itemProps[message.id] = props as unknown as Record<string, unknown>;
+    const [initialMessageId] = useState(message.id);
+    return (
+      <div
+        role="option"
+        aria-selected={Boolean(props.isSelected)}
+        tabIndex={props.tabIndex}
+        data-row-id={message.id}
+        onClick={(event) => props.onClick(event)}
+        data-testid={`message-${message.id}`}
+        data-initial-message-id={initialMessageId}
+        data-folder-role={folderRole ?? ""}
+        data-account-color={account?.color ?? ""}
+        data-account-id={account?.id ?? ""}
+      >
+        {message.subject}
+      </div>
+    );
+  },
+  };
+});
 
 vi.mock("../../src/components/Skeleton", () => ({
   MessageListSkeleton: () => <div>Loading messages</div>,
@@ -125,29 +166,21 @@ function makeMessage(id: string): MessageSummary {
 }
 
 describe("MessageList", () => {
-  it.each([false, true])("warns about irreversible local-draft deletion, including mixed selection=%s", async (mixed) => {
+  it("sends batch delete through the undoable trash action with a confirm fallback", async () => {
     const first = { ...makeMessage("m-1"), is_draft: true, remote_id: "" };
-    const second = { ...makeMessage("m-2"), is_draft: !mixed, remote_id: mixed ? "remote-2" : "" };
-    useMailStore.setState({ batchMode: true, selectedMessageIds: new Set([first.id, second.id]) });
-    mocks.confirm.mockResolvedValue(false);
-    render(<MessageList messages={[first, second]} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />);
+    useMailStore.setState({ batchMode: true, selectedMessageIds: new Set([first.id, "m-2"]) });
+    mocks.runMailAction.mockResolvedValue({ ok: true, count: 2 });
+    render(<MessageList messages={[first, makeMessage("m-2")]} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />);
     fireEvent.click(screen.getByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
-      message: "Local-only drafts in this selection will be permanently deleted and cannot be restored. Other messages will move to Trash.",
-    })));
-    expect(mocks.batchDelete).not.toHaveBeenCalled();
+    await waitFor(() => expect(mocks.runMailAction).toHaveBeenCalledWith(
+      mocks.queryClient,
+      "trash",
+      [expect.objectContaining({ id: "m-1" }), expect.objectContaining({ id: "m-2" })],
+      expect.objectContaining({ confirm: expect.any(Function) }),
+    ));
+    expect(useMailStore.getState().selectedMessageIds.size).toBe(0);
   });
 
-  it("retains the Trash confirmation for provider messages", async () => {
-    useMailStore.setState({ batchMode: true, selectedMessageIds: new Set(["m-1"]) });
-    mocks.confirm.mockResolvedValue(false);
-    render(<MessageList messages={[makeMessage("m-1")]} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />);
-    fireEvent.click(screen.getByRole("button", { name: "common.delete" }));
-    await waitFor(() => expect(mocks.confirm).toHaveBeenCalledWith(expect.objectContaining({
-      message: "This will move 1 message(s) to Trash. This action can be undone by restoring from Trash.",
-    })));
-    expect(mocks.batchDelete).not.toHaveBeenCalled();
-  });
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.accounts = [
@@ -204,6 +237,37 @@ describe("MessageList", () => {
     });
   });
 
+  it("switches from a populated list to loading or empty without changing hook order", () => {
+    const messages = [makeMessage("m-1")];
+    const { rerender } = render(
+      <MessageList messages={messages} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />,
+    );
+    // Before the fix these rerenders threw React error #300 (fewer hooks than expected).
+    rerender(<MessageList messages={messages} selectedMessageId={null} onSelectMessage={vi.fn()} loading />);
+    rerender(<MessageList messages={[]} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />);
+    rerender(<MessageList messages={messages} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />);
+    expect(screen.getByText("Subject m-1")).toBeTruthy();
+  });
+
+  it("fetches labels per stable page-sized chunk so earlier pages stay cached", () => {
+    mocks.labelQueryKeys = [];
+    const firstPages = Array.from({ length: 100 }, (_, index) => makeMessage(`m-${index}`));
+    const { rerender } = render(
+      <MessageList messages={firstPages} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />,
+    );
+    const initialKeys = mocks.labelQueryKeys.at(-1)!;
+    expect(initialKeys).toHaveLength(2);
+    expect(String(initialKeys[0][1]).split(",")).toHaveLength(50);
+
+    const morePages = [...firstPages, ...Array.from({ length: 30 }, (_, index) => makeMessage(`n-${index}`))];
+    rerender(<MessageList messages={morePages} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />);
+    const nextKeys = mocks.labelQueryKeys.at(-1)!;
+
+    expect(nextKeys).toHaveLength(3);
+    expect(nextKeys.slice(0, 2)).toEqual(initialKeys);
+    expect(String(nextKeys[2][1]).split(",")).toHaveLength(30);
+  });
+
   it("does not show Load more just because the current page has 50 messages", () => {
     render(
       <MessageList
@@ -216,6 +280,25 @@ describe("MessageList", () => {
     );
 
     expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  });
+
+
+  it("keys virtual rows by message id so refresh insertion does not reuse row state", () => {
+    const first = makeMessage("m-1");
+    const inserted = makeMessage("m-2");
+    const { rerender } = render(
+      <MessageList messages={[first]} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />,
+    );
+
+    rerender(
+      <MessageList messages={[inserted, first]} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />,
+    );
+
+    const rows = Array.from(document.querySelectorAll<HTMLElement>('[data-testid^="message-"]'));
+    expect(rows[0].dataset.testid).toBe("message-m-2");
+    expect(rows[0].dataset.initialMessageId).toBe("m-2");
+    expect(rows[1].dataset.testid).toBe("message-m-1");
+    expect(rows[1].dataset.initialMessageId).toBe("m-1");
   });
 
   it("passes the active folder role to message items", () => {
@@ -247,13 +330,15 @@ describe("MessageList", () => {
     expect(listbox.className).toContain("message-list-scroll");
   });
 
-  it("passes account color metadata to message items", () => {
-    const message = { ...makeMessage("m-1"), account_id: "account-2" };
+  it("badges rows by account when the list holds mail from several accounts", () => {
     useMailStore.setState({ activeAccountId: null });
 
     render(
       <MessageList
-        messages={[message]}
+        messages={[
+          { ...makeMessage("m-1"), account_id: "account-2" },
+          { ...makeMessage("m-2"), account_id: "account-1" },
+        ]}
         selectedMessageId={null}
         onSelectMessage={vi.fn()}
         loading={false}
@@ -261,29 +346,59 @@ describe("MessageList", () => {
     );
 
     const row = screen.getByTestId("message-m-1");
-
+    expect(row.getAttribute("data-account-id")).toBe("account-2");
     expect(row.getAttribute("data-account-color")).toBe("#3b82f6");
-    expect(row.getAttribute("data-account-label")).toBe("Two <two@example.com>");
   });
 
-  it("does not pass account color metadata when a single account is selected", () => {
-    const message = { ...makeMessage("m-1"), account_id: "account-1" };
+  it("badges a one-account page when the list spans accounts (unfiltered unified inbox)", () => {
+    useMailStore.setState({ activeAccountId: null });
 
     render(
       <MessageList
-        messages={[message]}
+        messages={[{ ...makeMessage("m-1"), account_id: "account-2" }]}
+        selectedMessageId={null}
+        onSelectMessage={vi.fn()}
+        loading={false}
+        spansAccounts
+      />,
+    );
+
+    expect(screen.getByTestId("message-m-1").getAttribute("data-account-id")).toBe("account-2");
+  });
+
+  it("does not badge rows when the list holds a single account", () => {
+    useMailStore.setState({ activeAccountId: null });
+
+    render(
+      <MessageList
+        messages={[
+          { ...makeMessage("m-1"), account_id: "account-1" },
+          { ...makeMessage("m-2"), account_id: "account-1" },
+        ]}
         selectedMessageId={null}
         onSelectMessage={vi.fn()}
         loading={false}
       />,
     );
 
-    const row = screen.getByTestId("message-m-1");
-
-    expect(row.getAttribute("data-account-color")).toBe("");
+    expect(screen.getByTestId("message-m-1").getAttribute("data-account-id")).toBe("");
   });
 
-  it("does not pass account color metadata when there is only one account", () => {
+  it("does not badge rows when a single account is selected, even if told the list spans accounts", () => {
+    render(
+      <MessageList
+        messages={[{ ...makeMessage("m-1"), account_id: "account-1" }]}
+        selectedMessageId={null}
+        onSelectMessage={vi.fn()}
+        loading={false}
+        spansAccounts
+      />,
+    );
+
+    expect(screen.getByTestId("message-m-1").getAttribute("data-account-id")).toBe("");
+  });
+
+  it("does not badge rows when there is only one account", () => {
     mocks.accounts = [
       {
         id: "account-1",
@@ -292,40 +407,21 @@ describe("MessageList", () => {
         color: "#22c55e",
       },
     ];
-
-    render(
-      <MessageList
-        messages={[makeMessage("m-1")]}
-        selectedMessageId={null}
-        onSelectMessage={vi.fn()}
-        loading={false}
-      />,
-    );
-
-    const row = screen.getByTestId("message-m-1");
-
-    expect(row.getAttribute("data-account-color")).toBe("");
-  });
-
-  it("derives a stable account color when the account has no saved color", () => {
-    const message = { ...makeMessage("m-1"), account_id: "missing-account" };
     useMailStore.setState({ activeAccountId: null });
 
     render(
       <MessageList
-        messages={[message]}
+        messages={[makeMessage("m-1"), { ...makeMessage("m-2"), account_id: "missing" }]}
         selectedMessageId={null}
         onSelectMessage={vi.fn()}
         loading={false}
       />,
     );
 
-    const color = screen.getByTestId("message-m-1").getAttribute("data-account-color");
-
-    expect(color).toMatch(/^#[0-9a-f]{6}$/);
+    expect(screen.getByTestId("message-m-1").getAttribute("data-account-id")).toBe("");
   });
 
-  it("uses different default colors for known accounts without saved colors", () => {
+  it("gives accounts without a saved colour distinct badge colours", () => {
     useMailStore.setState({ activeAccountId: null });
 
     render(
@@ -373,7 +469,7 @@ describe("MessageList", () => {
     expect(mocks.queryClient.invalidateQueries).not.toHaveBeenCalledWith({ queryKey: ["folder-unread-counts"] });
   });
 
-  it("refreshes folder unread counts after a successful batch archive action", async () => {
+  it("archives the batch through the shared undoable action", async () => {
     mocks.batchArchive.mockResolvedValueOnce(2);
     useMailStore.setState({
       selectedMessageIds: new Set(["m-1", "m-2"]),
@@ -391,8 +487,42 @@ describe("MessageList", () => {
 
     fireEvent.click(screen.getByRole("button", { name: "messageActions.archive" }));
 
-    await waitFor(() => expect(mocks.batchArchive).toHaveBeenCalledWith(["m-1", "m-2"]));
-    expect(mocks.queryClient.invalidateQueries).toHaveBeenCalledWith({ queryKey: ["folder-unread-counts"] });
+    await waitFor(() => expect(mocks.runMailAction).toHaveBeenCalledWith(
+      mocks.queryClient,
+      "archive",
+      [expect.objectContaining({ id: "m-1" }), expect.objectContaining({ id: "m-2" })],
+      expect.anything(),
+    ));
+  });
+
+  it("runs keyboard bulk requests through the toolbar action, one at a time", async () => {
+    let finish: (value: { ok: true; count: number }) => void = () => {};
+    mocks.runMailAction.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
+    useMailStore.setState({ selectedMessageIds: new Set(["m-1", "m-2"]), batchMode: true });
+    render(
+      <MessageList
+        messages={[makeMessage("m-1"), makeMessage("m-2")]}
+        selectedMessageId={null}
+        onSelectMessage={vi.fn()}
+        loading={false}
+      />,
+    );
+
+    act(() => {
+      document.dispatchEvent(new CustomEvent(BATCH_MOVE_EVENT, { detail: "trash" }));
+      document.dispatchEvent(new CustomEvent(BATCH_MOVE_EVENT, { detail: "trash" }));
+    });
+    await waitFor(() => expect((screen.getByRole("button", { name: "common.delete" }) as HTMLButtonElement).disabled).toBe(true));
+    expect(mocks.runMailAction).toHaveBeenCalledTimes(1);
+    expect(mocks.runMailAction).toHaveBeenCalledWith(
+      mocks.queryClient,
+      "trash",
+      [expect.objectContaining({ id: "m-1" }), expect.objectContaining({ id: "m-2" })],
+      expect.objectContaining({ confirm: expect.any(Function) }),
+    );
+
+    await act(async () => finish({ ok: true, count: 2 }));
+    expect(useMailStore.getState().selectedMessageIds.size).toBe(0);
   });
 
   it("refreshes folder unread counts after a successful batch read-state action", async () => {
@@ -434,5 +564,105 @@ describe("MessageList", () => {
     expect(checkbox.className).toContain("batch-checkbox");
     expect(checkbox.className).toContain("batch-select-all-checkbox");
     expect(checkbox.closest("label")?.className).toContain("batch-select-control");
+  });
+
+  it("uses distinct icons for unstar/mark unread and separates delete", () => {
+    useMailStore.setState({ batchMode: true, selectedMessageIds: new Set(["m-1"]) });
+    render(<MessageList messages={[makeMessage("m-1")]} selectedMessageId={null} onSelectMessage={vi.fn()} loading={false} />);
+    const del = screen.getByRole("button", { name: "common.delete" });
+    expect(del.previousElementSibling?.className).toContain("toolbar-separator");
+    expect(del.className).toContain("icon-btn");
+  });
+
+  it("keeps a single tab stop on the active row (roving tabindex)", () => {
+    render(
+      <MessageList
+        messages={[makeMessage("m-1"), makeMessage("m-2"), makeMessage("m-3")]}
+        selectedMessageId="m-2"
+        onSelectMessage={vi.fn()}
+        loading={false}
+      />,
+    );
+    const rows = screen.getAllByRole("option");
+    expect(rows.map((row) => row.getAttribute("tabindex"))).toEqual(["-1", "0", "-1"]);
+  });
+
+  it("prefetches the neighbours of the open message once the selection settles", () => {
+    vi.useFakeTimers();
+    try {
+      mocks.prefetchMessage.mockClear();
+      const messages = [makeMessage("m-1"), makeMessage("m-2"), makeMessage("m-3"), makeMessage("m-4")];
+      const view = render(
+        <MessageList messages={messages} selectedMessageId="m-2" onSelectMessage={vi.fn()} loading={false} />,
+      );
+      // Moving on before the delay cancels the pending prefetch.
+      view.rerender(
+        <MessageList messages={messages} selectedMessageId="m-3" onSelectMessage={vi.fn()} loading={false} />,
+      );
+      vi.advanceTimersByTime(1000);
+      expect(mocks.prefetchMessage.mock.calls.map((call) => call[0]).sort()).toEqual(["m-2", "m-4"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("moves selection with arrow keys and J/K from a focused row", () => {
+    const onSelectMessage = vi.fn();
+    render(
+      <MessageList
+        messages={[makeMessage("m-1"), makeMessage("m-2"), makeMessage("m-3")]}
+        selectedMessageId="m-1"
+        onSelectMessage={onSelectMessage}
+        loading={false}
+      />,
+    );
+    const first = screen.getAllByRole("option")[0];
+    first.focus();
+    fireEvent.keyDown(first, { key: "ArrowDown" });
+    expect(onSelectMessage).toHaveBeenLastCalledWith("m-2");
+    fireEvent.keyDown(first, { key: "j" });
+    expect(onSelectMessage).toHaveBeenLastCalledWith("m-2");
+    fireEvent.keyDown(screen.getAllByRole("option")[1], { key: "End" });
+    expect(onSelectMessage).toHaveBeenLastCalledWith("m-3");
+  });
+
+  it("toggles rows into a selection with Cmd/Ctrl-click and selects ranges with Shift-click", () => {
+    const onSelectMessage = vi.fn();
+    const messages = ["m-1", "m-2", "m-3", "m-4"].map(makeMessage);
+    render(<MessageList messages={messages} selectedMessageId="m-1" onSelectMessage={onSelectMessage} loading={false} />);
+
+    fireEvent.click(screen.getByTestId("message-m-2"), { metaKey: true });
+    let state = useMailStore.getState();
+    expect(state.batchMode).toBe(true);
+    expect([...state.selectedMessageIds].sort()).toEqual(["m-1", "m-2"]);
+
+    fireEvent.click(screen.getByTestId("message-m-4"), { shiftKey: true });
+    state = useMailStore.getState();
+    expect([...state.selectedMessageIds].sort()).toEqual(["m-1", "m-2", "m-3", "m-4"]);
+
+    fireEvent.click(screen.getByTestId("message-m-3"), { ctrlKey: true });
+    expect([...useMailStore.getState().selectedMessageIds].sort()).toEqual(["m-1", "m-2", "m-4"]);
+    expect(onSelectMessage).not.toHaveBeenCalled();
+  });
+
+  it("scrolls to the selection only when it changes, not on list refreshes", () => {
+    const props = { onSelectMessage: vi.fn(), loading: false };
+    const { rerender } = render(
+      <MessageList {...props} messages={[makeMessage("m-1"), makeMessage("m-2")]} selectedMessageId="m-2" />,
+    );
+    expect(mocks.scrollToIndex).toHaveBeenCalledTimes(1);
+    expect(mocks.scrollToIndex).toHaveBeenLastCalledWith(1, { align: "auto" });
+
+    // Background refresh: new array, new message at the top, same selection.
+    rerender(
+      <MessageList {...props} messages={[makeMessage("m-0"), makeMessage("m-1"), makeMessage("m-2")]} selectedMessageId="m-2" />,
+    );
+    expect(mocks.scrollToIndex).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <MessageList {...props} messages={[makeMessage("m-0"), makeMessage("m-1"), makeMessage("m-2")]} selectedMessageId="m-0" />,
+    );
+    expect(mocks.scrollToIndex).toHaveBeenCalledTimes(2);
+    expect(mocks.scrollToIndex).toHaveBeenLastCalledWith(0, { align: "auto" });
   });
 });

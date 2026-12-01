@@ -1,20 +1,28 @@
 pub mod accounts;
+pub mod agent;
+pub mod agent_chat;
 pub use accounts::SyncState;
 pub mod attachments;
 pub mod auth_data;
 pub mod cloud_sync;
 pub mod contacts;
+pub mod folder_management;
 pub mod folders;
 pub mod kanban;
 pub mod labels;
+pub mod mail_archive;
+pub mod mcp;
 pub mod messages;
 pub mod migrations;
+pub mod notify;
 pub mod pending_ops;
 pub mod rules;
+pub mod scheduled_sends;
 pub mod search_pending;
 pub mod secure_user_data;
 pub mod snooze;
 pub mod sync_failures;
+pub mod threads;
 pub mod translate_config;
 pub mod trusted_senders;
 pub mod vcard;
@@ -26,6 +34,22 @@ use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 use std::sync::Arc;
 
+/// Upper bound of pages released per [`Store::run_maintenance`] call (16 MiB
+/// at the default 4 KiB page size).
+pub const MAINTENANCE_PAGES_PER_STEP: i64 = 4096;
+
+/// What [`Store::run_maintenance`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaintenanceReport {
+    Nothing,
+    Incremental { freed_pages: i64 },
+    FullVacuum { freed_bytes: i64 },
+}
+
+// SQLite limits the number of bound variables per statement. Keep dynamic
+// IN batches far below that ceiling instead of depending on caller batch sizes.
+pub(crate) const SQL_IN_CHUNK_SIZE: usize = 500;
+
 pub struct Store {
     read_pool: Pool<SqliteConnectionManager>,
     write_pool: Pool<SqliteConnectionManager>,
@@ -33,6 +57,15 @@ pub struct Store {
 
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_progress(path, &mut |_| {})
+    }
+
+    /// [`Store::open`], reporting schema-upgrade progress (see
+    /// [`migrations::pending_migration_from`] to know beforehand).
+    pub fn open_with_progress(
+        path: &Path,
+        progress: &mut dyn FnMut(migrations::MigrationProgress),
+    ) -> Result<Self> {
         let write_manager = SqliteConnectionManager::file(path).with_init(|conn| {
             conn.execute_batch(
                 "PRAGMA foreign_keys=ON; PRAGMA busy_timeout=5000; PRAGMA synchronous=NORMAL;",
@@ -59,7 +92,7 @@ impl Store {
             read_pool,
             write_pool,
         };
-        store.initialize()?;
+        store.initialize(progress)?;
         Ok(store)
     }
 
@@ -101,16 +134,16 @@ impl Store {
             read_pool,
             write_pool,
         };
-        store.initialize()?;
+        store.initialize(&mut |_| {})?;
         Ok(store)
     }
 
-    fn initialize(&self) -> Result<()> {
+    fn initialize(&self, progress: &mut dyn FnMut(migrations::MigrationProgress)) -> Result<()> {
         let conn = self
             .write_pool
             .get()
             .map_err(|e| PebbleError::Internal(format!("Pool error: {e}")))?;
-        migrations::run_migrations(&conn)
+        migrations::run_migrations_with_progress(&conn, progress)
     }
 
     /// Obtain a read-only connection from the pool.
@@ -168,6 +201,44 @@ impl Store {
         self.with_write(|conn| {
             conn.execute_batch("VACUUM")?;
             Ok(())
+        })
+    }
+
+    /// Periodic, writer-friendly space reclamation.
+    ///
+    /// * Always runs `PRAGMA optimize` (cheap planner-statistics refresh).
+    /// * With `auto_vacuum = INCREMENTAL`, frees at most
+    ///   [`MAINTENANCE_PAGES_PER_STEP`] pages per call, holding the writer
+    ///   only for a short, bounded time.
+    /// * Otherwise (legacy databases), a full VACUUM runs only when at least
+    ///   a quarter of the file (and > 64 MiB) is free; it also switches the
+    ///   database to incremental mode so this is a one-off.
+    pub fn run_maintenance(&self) -> Result<MaintenanceReport> {
+        self.with_write(|conn| {
+            conn.execute_batch("PRAGMA optimize;")?;
+            let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |r| r.get(0))?;
+            let free_pages: i64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+            let page_count: i64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+            if free_pages == 0 {
+                return Ok(MaintenanceReport::Nothing);
+            }
+            if auto_vacuum == 2 {
+                conn.execute_batch(&format!(
+                    "PRAGMA incremental_vacuum({MAINTENANCE_PAGES_PER_STEP});"
+                ))?;
+                return Ok(MaintenanceReport::Incremental {
+                    freed_pages: free_pages.min(MAINTENANCE_PAGES_PER_STEP),
+                });
+            }
+            let free_bytes = free_pages.saturating_mul(page_size);
+            if free_pages.saturating_mul(4) >= page_count && free_bytes > 64 * 1024 * 1024 {
+                conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+                return Ok(MaintenanceReport::FullVacuum {
+                    freed_bytes: free_bytes,
+                });
+            }
+            Ok(MaintenanceReport::Nothing)
         })
     }
 
