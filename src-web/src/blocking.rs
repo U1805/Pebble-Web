@@ -21,3 +21,14 @@ where
         .await
         .map_err(|e| PebbleError::Internal(format!("Task join error: {e}")))?
 }
+
+/// Run a synchronous phase that borrows state while handing other Tokio work
+/// back to the multithreaded scheduler. Matches the shared command helper.
+pub(crate) fn run_blocking_borrowed<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}

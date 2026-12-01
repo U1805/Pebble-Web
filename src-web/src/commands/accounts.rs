@@ -1,18 +1,22 @@
+use pebble_core::traits::FolderProvider;
 use pebble_core::{new_id, now_timestamp, Account, HttpProxyConfig, PebbleError, ProviderType};
-use pebble_mail::{ConnectionSecurity, ImapConfig, ProxyConfig, SmtpConfig};
+use pebble_mail::{
+    ConnectionSecurity, ImapConfig, ImapProvider, Pop3Config, Pop3Provider, ProxyConfig, SmtpConfig,
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::commands::encrypted_store;
 use crate::commands::network::{
-    account_proxy_setting_from_parts, http_proxy_from_mail_proxy, is_inherit_proxy_mode,
-    mail_proxy_from_http, normalize_account_proxy_setting,
-    proxy_config_from_parts as http_proxy_config_from_parts, AccountProxyMode, AccountProxySetting,
+    account_proxy_setting_from_parts, get_global_proxy_raw, http_proxy_from_mail_proxy,
+    is_inherit_proxy_mode, mail_proxy_from_http, normalize_account_proxy_setting,
+    proxy_config_from_parts as http_proxy_config_from_parts, resolve_effective_proxy,
+    resolve_mail_proxy_from_mode, AccountProxyMode, AccountProxySetting,
 };
 use crate::error::ApiError;
 use crate::state::AppStateRef;
 
-/// 与桌面端 src-tauri/src/commands/accounts.rs 的 AddAccountRequest 字节级对齐。
+/// 手动添加 IMAP/POP3 账户的命令参数，契约参照 Tauri accounts 模块。
 #[derive(Deserialize)]
 pub struct AddAccountRequest {
     #[serde(default)]
@@ -40,7 +44,7 @@ pub struct AddAccountRequest {
     pub proxy_port: Option<u16>,
 }
 
-/// 与桌面端 StoredAccountCredentials 字节级一致的存储结构（auth_data 数据格式兼容）。
+/// 加密 auth_data 中的持久化凭据，兼容 Tauri StoredAccountCredentials 格式。
 ///
 /// 注意：不能用 pebble-mail 的 ImapConfig/SmtpConfig 直接序列化存储——
 /// 它们为匹配运行时用途 skip_serializing password，而桌面端会把密码明文
@@ -469,8 +473,9 @@ pub async fn add_account(state: AppStateRef, args: Value) -> Result<Value, ApiEr
                 "imap".to_string()
             });
             if matches!(provider, ProviderType::Imap) {
-                // 新 IMAP 账户默认只同步收件箱，其余邮箱由账户编辑器按需开启
+                // 首次 LIST 后由共享同步流程加入标准目录，用户保存的选择优先。
                 s.selected_imap_folder_remote_ids = Some(Vec::new());
+                s.imap_default_folders_pending = true;
             }
         })?;
 
@@ -713,33 +718,40 @@ pub async fn delete_account(state: AppStateRef, args: Value) -> Result<Value, Ap
     let req: DeleteAccountRequest = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid delete_account args: {e}")))?;
 
-    let _ = state.sync_manager.stop_account(&req.account_id).await;
-    let message_ids = match state.store.list_message_ids_by_account(&req.account_id) {
-        Ok(ids) => ids,
-        Err(error) => {
-            tracing::warn!(
-                account_id = %req.account_id,
-                "Failed to collect message IDs for attachment cleanup: {error}"
-            );
-            Vec::new()
-        }
-    };
-
-    // Search cleanup is best-effort, matching the desktop adapter. A stale
-    // Tantivy document must not prevent the authoritative account row from
-    // being deleted, and reporting an error after the DB delete would leave
-    // the caller with a misleading partial-success result.
-    if let Err(error) = state.search.delete_by_account(&req.account_id) {
-        tracing::warn!(
-            account_id = %req.account_id,
-            "Failed to clean search index while deleting account: {error}"
-        );
-    }
-
+    let lifecycle = state
+        .sync_manager
+        .account_lifecycle_lock(&req.account_id)
+        .await;
+    let _lifecycle = lifecycle.lock().await;
     state
-        .store
-        .delete_account(&req.account_id)
-        .map_err(ApiError::from_store)?;
+        .sync_manager
+        .stop_account_gracefully_inner(&req.account_id, std::time::Duration::from_secs(5))
+        .await;
+    let message_ids = crate::blocking::run_blocking({
+        let state = state.clone();
+        let account_id = req.account_id.clone();
+        move || {
+            let message_ids = state
+                .store
+                .list_message_ids_by_account(&account_id)
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        "Failed to collect attachment IDs for account {account_id}: {error}"
+                    );
+                    Vec::new()
+                });
+            state.store.delete_account(&account_id)?;
+            if let Err(error) = state.store.remove_account_from_mcp_grants(&account_id) {
+                tracing::warn!("Failed to drop the account from MCP grants: {error}");
+            }
+            let _guard = crate::commands::indexing::search_write_guard();
+            if let Err(error) = state.search.delete_by_account(&account_id) {
+                tracing::warn!("Failed to clean search index for account {account_id}: {error}");
+            }
+            Ok(message_ids)
+        }
+    })
+    .await?;
 
     let attachments_dir = state.attachments_dir.clone();
     if let Err(error) = tokio::task::spawn_blocking(move || {
@@ -762,8 +774,238 @@ pub async fn delete_account(state: AppStateRef, args: Value) -> Result<Value, Ap
         );
     }
 
+    state
+        .oauth_account_locks
+        .lock()
+        .await
+        .remove(&req.account_id);
+    state.secure_user_data_locks.lock().await.retain(|key, _| {
+        key != &req.account_id
+            && !key.starts_with(&format!("{}:", req.account_id))
+            && !key.ends_with(&format!(":{}", req.account_id))
+    });
+
     Ok(Value::Null)
 }
-mod connection;
+/// 与桌面端 TestConnectionRequest 字段对齐（snake_case）。
+#[derive(Deserialize)]
+pub struct TestConnectionRequest {
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub imap_security: ConnectionSecurity,
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
+    #[serde(default)]
+    pub proxy_host: Option<String>,
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub allow_plaintext: bool,
+}
 
-pub(crate) use connection::{test_account_connection, test_imap_connection, test_pop3_connection};
+/// 与桌面端 TestPop3ConnectionRequest 字段对齐（snake_case）。
+#[derive(Deserialize)]
+pub struct TestPop3ConnectionRequest {
+    pub pop3_host: String,
+    pub pop3_port: u16,
+    pub pop3_security: ConnectionSecurity,
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
+    #[serde(default)]
+    pub proxy_host: Option<String>,
+    #[serde(default)]
+    pub proxy_port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<String>,
+    #[serde(default)]
+    pub allow_plaintext: bool,
+}
+
+/// 新建账户表单的连接测试：按参数实际连接 IMAP 服务器。
+/// 参数：{ request: {...} }（tauri 命令参数 request，结构按桌面 TestConnectionRequest serde）。
+/// 含凭据时做登录验证，否则仅验证连通性。
+/// 核心连接错误保留与桌面端相同的 PebbleError 语义，再由 Web transport 映射为 HTTP 响应。
+pub async fn test_imap_connection(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    let request = args.get("request").cloned().ok_or_else(|| {
+        ApiError::BadRequest("invalid test_imap_connection args: expected request".into())
+    })?;
+    let req: TestConnectionRequest = serde_json::from_value(request)
+        .map_err(|e| ApiError::BadRequest(format!("invalid test_imap_connection args: {e}")))?;
+
+    validate_connection_security(
+        "IMAP",
+        &req.imap_host,
+        &req.imap_security,
+        req.allow_plaintext,
+    )?;
+
+    let requested_proxy =
+        http_proxy_config_from_parts(req.proxy_host, req.proxy_port, "Connection test proxy")?;
+    let proxy = resolve_effective_proxy(
+        requested_proxy,
+        get_global_proxy_raw(&state.crypto, &state.store)?,
+    )
+    .map(mail_proxy_from_http);
+
+    let username = req.username.unwrap_or_default();
+    let password = req.password.unwrap_or_default();
+    // 登录名默认回退到邮箱（与 add_account 的 resolve_username 同语义）
+    let login = if username.is_empty() {
+        req.email.unwrap_or_default()
+    } else {
+        username
+    };
+
+    let config = ImapConfig {
+        host: req.imap_host,
+        port: req.imap_port,
+        username: login,
+        password,
+        security: req.imap_security,
+        accept_invalid_certs: req.accept_invalid_certs,
+        proxy,
+    };
+
+    let report = if !config.username.is_empty() && !config.password.is_empty() {
+        ImapProvider::test_connection_with_login(&config).await?
+    } else {
+        ImapProvider::test_connection(&config).await?
+    };
+
+    Ok(json!(report))
+}
+
+/// 新建 POP3 账户表单的连接测试：必须使用凭据完成 POP3 登录。
+/// 参数：{ request: {...} }（字段与桌面端命令保持一致）。
+pub async fn test_pop3_connection(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    let request = args.get("request").cloned().ok_or_else(|| {
+        ApiError::BadRequest("invalid test_pop3_connection args: expected request".into())
+    })?;
+    let req: TestPop3ConnectionRequest = serde_json::from_value(request)
+        .map_err(|e| ApiError::BadRequest(format!("invalid test_pop3_connection args: {e}")))?;
+
+    validate_connection_security(
+        "POP3",
+        &req.pop3_host,
+        &req.pop3_security,
+        req.allow_plaintext,
+    )?;
+
+    let requested_proxy =
+        http_proxy_config_from_parts(req.proxy_host, req.proxy_port, "Connection test proxy")?;
+    let proxy = resolve_effective_proxy(
+        requested_proxy,
+        get_global_proxy_raw(&state.crypto, &state.store)?,
+    )
+    .map(mail_proxy_from_http);
+    let username = req.username.unwrap_or_default();
+    let password = req.password.unwrap_or_default();
+    if username.is_empty() || password.is_empty() {
+        return Err(PebbleError::Auth(
+            "POP3 username and password are required for connection test".to_string(),
+        )
+        .into());
+    }
+
+    let config = Pop3Config {
+        host: req.pop3_host,
+        port: req.pop3_port,
+        username,
+        password,
+        security: req.pop3_security,
+        accept_invalid_certs: req.accept_invalid_certs,
+        proxy,
+    };
+    let report = Pop3Provider::test_connection(&config).await?;
+    Ok(json!(report))
+}
+
+/// 已存在账户的连接测试：读取 auth_data 中保存的 IMAP 配置并做登录验证。
+/// 参数：{ account_id }（调用层已由前端 accountId 转换）。
+pub async fn test_account_connection(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    let account_id = args
+        .get("account_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            ApiError::BadRequest("invalid test_account_connection args: expected account_id".into())
+        })?
+        .to_string();
+
+    let account = state
+        .store
+        .get_account(&account_id)?
+        .ok_or_else(|| PebbleError::Internal(format!("Account not found: {account_id}")))?;
+
+    let report = match account.provider {
+        ProviderType::Imap => {
+            let decrypted =
+                encrypted_store::load_account_auth_data(&state.crypto, &state.store, &account_id)?
+                    .ok_or_else(|| PebbleError::Internal("No auth data found".into()))?;
+            let credentials = deserialize_account_credentials(&decrypted)?;
+            let proxy = resolve_mail_proxy_from_mode(
+                &state.crypto,
+                &state.store,
+                credentials.proxy_mode,
+                credentials.imap.proxy.clone(),
+            )?;
+            let security = credentials.imap.security();
+            let config = ImapConfig {
+                host: credentials.imap.host,
+                port: credentials.imap.port,
+                username: credentials.imap.username,
+                password: credentials.imap.password,
+                security,
+                accept_invalid_certs: credentials.imap.accept_invalid_certs,
+                proxy,
+            };
+            ImapProvider::test_connection_with_login(&config).await?
+        }
+        ProviderType::Pop3 => {
+            let decrypted =
+                encrypted_store::load_account_auth_data(&state.crypto, &state.store, &account_id)?
+                    .ok_or_else(|| PebbleError::Internal("No auth data found".into()))?;
+            let credentials = deserialize_account_credentials(&decrypted)?;
+            let proxy = resolve_mail_proxy_from_mode(
+                &state.crypto,
+                &state.store,
+                credentials.proxy_mode,
+                credentials.imap.proxy.clone(),
+            )?;
+            let security = credentials.imap.security();
+            let config = Pop3Config {
+                host: credentials.imap.host,
+                port: credentials.imap.port,
+                username: credentials.imap.username,
+                password: credentials.imap.password,
+                security,
+                accept_invalid_certs: credentials.imap.accept_invalid_certs,
+                proxy,
+            };
+            Pop3Provider::test_connection(&config).await?
+        }
+        ProviderType::Gmail => {
+            let provider = crate::commands::messages::connect_gmail(&state, &account_id).await?;
+            let (email, _history_id) = provider.get_profile().await?;
+            if email.is_empty() {
+                "Gmail connection successful".to_string()
+            } else {
+                format!("Gmail connection successful ({email})")
+            }
+        }
+        ProviderType::Outlook => {
+            let provider = crate::commands::messages::connect_outlook(&state, &account_id).await?;
+            let folders = provider.list_folders().await?;
+            format!("Outlook connection successful ({} folders)", folders.len())
+        }
+    };
+
+    Ok(json!(report))
+}

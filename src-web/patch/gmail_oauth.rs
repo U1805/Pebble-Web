@@ -1,4 +1,4 @@
-//! Ensure Google issues a refresh token for Gmail OAuth accounts.
+//! Request offline access and consent for Gmail OAuth accounts.
 //!
 //! The shared OAuth request only asks for scopes and PKCE. Google treats that
 //! as online access and can therefore return an access token without a refresh

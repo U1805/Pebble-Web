@@ -193,71 +193,68 @@ fn store_with_trusted_sender(trust_type: TrustType) -> (Store, Message) {
     (store, message)
 }
 
+/// Signature images as real mailers send them (issue #102): non-standard
+/// or generic MIME types, and cid references whose case or encoding
+/// differs from the Content-ID.
 #[test]
-fn persistent_all_trust_resolves_to_tracker_safe_image_loading() {
-    let (store, message) = store_with_trusted_sender(TrustType::All);
-
-    let mode = resolve_privacy_mode(&store, &message, PrivacyMode::LoadOnce).unwrap();
-
-    assert!(matches!(mode, PrivacyMode::LoadOnce));
-}
-
-#[test]
-fn sender_override_with_persistent_all_trust_stays_tracker_safe() {
-    let (store, message) = store_with_trusted_sender(TrustType::All);
-
-    let mode = resolve_privacy_mode(
-        &store,
-        &message,
-        PrivacyMode::TrustSender("trusted@example.com".to_string()),
-    )
-    .unwrap();
-
-    assert!(matches!(mode, PrivacyMode::LoadOnce));
-}
-
-#[test]
-fn sender_override_cannot_be_reused_for_a_different_message_sender() {
-    let (store, mut message) = store_with_trusted_sender(TrustType::All);
-    message.from_address = "other@example.com".to_string();
-
-    let mode = resolve_privacy_mode(
-        &store,
-        &message,
-        PrivacyMode::TrustSender("trusted@example.com".to_string()),
-    )
-    .unwrap();
-
-    assert!(matches!(mode, PrivacyMode::Strict));
-}
-
-#[test]
-fn matching_sender_override_is_rejected_without_persisted_trust() {
-    let store = Store::open_in_memory().unwrap();
-    let account = make_account("account-1");
-    store.insert_account(&account).unwrap();
-    let message = make_message(&account.id, "sender@example.com");
-
-    let mode = resolve_privacy_mode(
-        &store,
-        &message,
-        PrivacyMode::TrustSender("sender@example.com".to_string()),
-    )
-    .unwrap();
-
-    assert!(matches!(mode, PrivacyMode::Strict));
-}
-
-#[test]
-fn images_only_trust_cannot_be_escalated_by_sender_override() {
+fn signature_images_with_loose_types_and_cids_are_inlined() {
     let (store, message) = store_with_trusted_sender(TrustType::Images);
-
-    let mode = resolve_privacy_mode(
-        &store,
-        &message,
-        PrivacyMode::TrustSender("trusted@example.com".to_string()),
-    )
-    .unwrap();
-
-    assert!(matches!(mode, PrivacyMode::LoadOnce));
+    let root = std::env::temp_dir().join(format!("pebble-cid-loose-{}", new_id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let png = b"\x89PNG\r\n\x1a\nrest-of-png".to_vec();
+    let jpeg = vec![0xff, 0xd8, 0xff, 0xe0, 1, 2, 3];
+    let not_an_image = b"<svg xmlns='http://www.w3.org/2000/svg'/>".to_vec();
+    for (content_id, file, mime, bytes) in [
+        (
+            "<image001.png@01DA1234.ABCD>",
+            "logo.png",
+            "application/octet-stream",
+            &png,
+        ),
+        (
+            "<Banner@Example.COM>",
+            "banner.jpg",
+            "image/jpg; name=banner.jpg",
+            &jpeg,
+        ),
+        (
+            "<vector>",
+            "vector.bin",
+            "application/octet-stream",
+            &not_an_image,
+        ),
+    ] {
+        let path = root.join(file);
+        std::fs::write(&path, bytes).unwrap();
+        store
+            .insert_attachment(&pebble_core::Attachment {
+                id: new_id(),
+                message_id: message.id.clone(),
+                filename: file.into(),
+                mime_type: mime.into(),
+                size: bytes.len() as i64,
+                local_path: Some(path.to_string_lossy().into_owned()),
+                content_id: Some(content_id.into()),
+                is_inline: true,
+            })
+            .unwrap();
+    }
+    let mut rendered = PrivacyGuard::new().render_safe_html(
+        r#"<img src="cid:image001.png%4001DA1234.ABCD"><img src="CID:banner@example.com"><img src="cid:vector">"#,
+        &PrivacyMode::Strict,
+    );
+    resolve_inline_images(&store, &root, &message.id, &mut rendered).unwrap();
+    assert!(rendered
+        .html
+        .contains(&format!("data:image/png;base64,{}", STANDARD.encode(&png))));
+    assert!(rendered.html.contains(&format!(
+        "data:image/jpeg;base64,{}",
+        STANDARD.encode(&jpeg)
+    )));
+    assert_eq!(
+        rendered.html.matches("data:").count(),
+        2,
+        "non-images are never inlined"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

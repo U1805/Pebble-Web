@@ -1,22 +1,20 @@
+#[path = "../../../src-tauri/src/commands/attachment_preview.rs"]
+mod attachment_preview;
 use axum::{
     body::Body,
-    extract::{Multipart, Path as AxumPath, State},
+    extract::{Path as AxumPath, State},
     http::{header, HeaderMap},
     response::Response,
-    Json,
 };
 use pebble_core::{Attachment, PebbleError};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
-use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 
 use crate::auth;
 use crate::blocking::run_blocking;
 use crate::error::ApiError;
 use crate::state::AppStateRef;
-
-static COMPOSE_STAGING_LOCK: Mutex<()> = Mutex::const_new(());
 
 /// 列出邮件的附件。
 #[derive(serde::Deserialize)]
@@ -64,7 +62,7 @@ fn is_windows_reserved_name(name: &str) -> bool {
 
 /// Keep staged names inert across platforms; the path is always generated below
 /// the server-owned compose_staging directory.
-fn sanitize_staged_filename(name: &str) -> String {
+pub(super) fn sanitize_staged_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
     if base == "." || base == ".." {
         return "attachment".to_string();
@@ -184,123 +182,6 @@ fn unique_save_path(save_path: &Path, attempt: u32) -> PathBuf {
     parent.join(format!("{stem} ({attempt}){extension}"))
 }
 
-pub(crate) fn stage_compose_attachment_bytes(
-    attachments_dir: &Path,
-    filename: &str,
-    bytes: &[u8],
-) -> Result<PathBuf, PebbleError> {
-    let staging_dir = attachments_dir.join("compose_staging");
-    std::fs::create_dir_all(&staging_dir).map_err(|e| {
-        PebbleError::Internal(format!(
-            "Failed to create compose attachment staging directory {}: {e}",
-            staging_dir.display()
-        ))
-    })?;
-    let canonical_staging_dir = staging_dir.canonicalize().map_err(|e| {
-        PebbleError::Internal(format!(
-            "Failed to resolve compose attachment staging directory {}: {e}",
-            staging_dir.display()
-        ))
-    })?;
-    let safe_filename = sanitize_staged_filename(filename);
-    let staged_dir = canonical_staging_dir.join(pebble_core::new_id());
-    std::fs::create_dir_all(&staged_dir).map_err(|e| {
-        PebbleError::Internal(format!(
-            "Failed to create compose attachment staging directory {}: {e}",
-            staged_dir.display()
-        ))
-    })?;
-    let staged_path = staged_dir.join(safe_filename);
-    std::fs::write(&staged_path, bytes).map_err(|e| {
-        PebbleError::Internal(format!(
-            "Failed to stage compose attachment {}: {e}",
-            staged_path.display()
-        ))
-    })?;
-    Ok(staged_path)
-}
-
-pub(crate) fn cleanup_staged_compose_attachment_path(
-    attachments_dir: &Path,
-    path: &Path,
-) -> Result<(), PebbleError> {
-    let staging_dir = attachments_dir.join("compose_staging");
-    let canonical_staging_dir = staging_dir.canonicalize().map_err(|e| {
-        PebbleError::Internal(format!(
-            "Failed to resolve compose attachment staging directory {}: {e}",
-            staging_dir.display()
-        ))
-    })?;
-    let canonical_path = path.canonicalize().map_err(|e| {
-        PebbleError::Internal(format!(
-            "Failed to resolve staged compose attachment {}: {e}",
-            path.display()
-        ))
-    })?;
-    let parent = canonical_path.parent().ok_or_else(|| {
-        PebbleError::Validation("Staged compose attachment has no parent directory".to_string())
-    })?;
-    if !canonical_path.starts_with(&canonical_staging_dir)
-        || parent.parent() != Some(canonical_staging_dir.as_path())
-        || !canonical_path.is_file()
-    {
-        return Err(PebbleError::Validation(format!(
-            "Path is not a staged compose attachment: {}",
-            canonical_path.display()
-        )));
-    }
-
-    std::fs::remove_file(&canonical_path).map_err(|e| {
-        PebbleError::Internal(format!(
-            "Failed to remove staged compose attachment {}: {e}",
-            canonical_path.display()
-        ))
-    })?;
-    if let Err(error) = std::fs::remove_dir(parent) {
-        if error.kind() != std::io::ErrorKind::DirectoryNotEmpty
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(PebbleError::Internal(format!(
-                "Failed to remove staged compose attachment directory {}: {error}",
-                parent.display()
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn validate_staged_attachment_paths(
-    attachments_dir: &Path,
-    paths: &[String],
-) -> Result<Vec<String>, PebbleError> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
-    let staging_dir = attachments_dir
-        .join("compose_staging")
-        .canonicalize()
-        .map_err(|e| {
-            PebbleError::Internal(format!("Failed to resolve compose staging directory: {e}"))
-        })?;
-    let mut validated = Vec::with_capacity(paths.len());
-    for raw_path in paths {
-        let canonical = Path::new(raw_path).canonicalize().map_err(|e| {
-            PebbleError::Internal(format!("Attachment path not found: {raw_path} ({e})"))
-        })?;
-        let parent = canonical.parent();
-        if !canonical.starts_with(&staging_dir)
-            || parent.and_then(Path::parent) != Some(staging_dir.as_path())
-            || !canonical.is_file()
-        {
-            return Err(PebbleError::Validation(
-                "Attachment path is outside compose staging".to_string(),
-            ));
-        }
-        validated.push(canonical.to_string_lossy().into_owned());
-    }
-    Ok(validated)
-}
-
 pub(crate) fn stage_local_attachment_records(
     attachments_root: &Path,
     message_id: &str,
@@ -320,13 +201,13 @@ pub(crate) fn stage_local_attachment_records(
     for source in source_paths {
         let source_path = Path::new(source);
         let metadata = source_path.metadata().map_err(|e| {
-            cleanup_local_attachment_records(&records);
+            cleanup_staged_attachment_records(&records);
             PebbleError::Internal(format!(
                 "Attachment source file not available: {source} ({e})"
             ))
         })?;
         if !metadata.is_file() {
-            cleanup_local_attachment_records(&records);
+            cleanup_staged_attachment_records(&records);
             return Err(PebbleError::Validation(format!(
                 "Attachment source is not a file: {source}"
             )));
@@ -339,7 +220,7 @@ pub(crate) fn stage_local_attachment_records(
         );
         let attachment_dir = message_dir.join(pebble_core::new_id());
         if let Err(error) = std::fs::create_dir_all(&attachment_dir) {
-            cleanup_local_attachment_records(&records);
+            cleanup_staged_attachment_records(&records);
             return Err(PebbleError::Internal(format!(
                 "Failed to create local attachment directory {}: {error}",
                 attachment_dir.display()
@@ -350,7 +231,7 @@ pub(crate) fn stage_local_attachment_records(
             Ok(path) => path,
             Err(error) => {
                 let _ = std::fs::remove_dir_all(&attachment_dir);
-                cleanup_local_attachment_records(&records);
+                cleanup_staged_attachment_records(&records);
                 return Err(error);
             }
         };
@@ -371,7 +252,7 @@ pub(crate) fn stage_local_attachment_records(
     Ok(records)
 }
 
-pub(crate) fn cleanup_local_attachment_records(records: &[Attachment]) {
+pub(crate) fn cleanup_staged_attachment_records(records: &[Attachment]) {
     for record in records {
         let Some(path) = record.local_path.as_deref().map(Path::new) else {
             continue;
@@ -388,99 +269,6 @@ pub(crate) fn cleanup_local_attachment_records(records: &[Attachment]) {
             let _ = std::fs::remove_dir(parent);
         }
     }
-}
-
-/// Browser upload endpoint for compose attachments.
-///
-/// The command-style JSON endpoint remains available for desktop parity, but
-/// browsers must not expand binary data into a JSON number array: that makes
-/// ordinary 25 MiB attachments exceed the server's buffered request limit.
-pub async fn stage_compose_attachment_multipart(
-    State(state): State<AppStateRef>,
-    headers: HeaderMap,
-    mut multipart: Multipart,
-) -> Result<Json<Value>, ApiError> {
-    auth::require_auth(&state, &headers)?;
-
-    let mut filename = None;
-    let mut file_bytes = None;
-    while let Some(field) = multipart
-        .next_field()
-        .await
-        .map_err(|error| ApiError::BadRequest(format!("invalid multipart upload: {error}")))?
-    {
-        let field_name = field.name().map(str::to_owned);
-        let field_filename = field.file_name().map(str::to_owned);
-        match field_name.as_deref() {
-            Some("filename") => {
-                filename = Some(field.text().await.map_err(|error| {
-                    ApiError::BadRequest(format!("invalid attachment filename: {error}"))
-                })?);
-            }
-            Some("file") => {
-                if filename.is_none() {
-                    filename = field_filename;
-                }
-                file_bytes = Some(field.bytes().await.map_err(|error| {
-                    ApiError::BadRequest(format!("invalid attachment bytes: {error}"))
-                })?);
-            }
-            _ => {}
-        }
-    }
-
-    let filename = filename
-        .filter(|value| !value.trim().is_empty())
-        .unwrap_or_else(|| "attachment".to_string());
-    let bytes = file_bytes.ok_or_else(|| {
-        ApiError::BadRequest("multipart upload is missing the file field".to_string())
-    })?;
-
-    let _guard = COMPOSE_STAGING_LOCK.lock().await;
-    let attachments_dir = state.attachments_dir.clone();
-    let path =
-        run_blocking(move || stage_compose_attachment_bytes(&attachments_dir, &filename, &bytes))
-            .await?;
-    Ok(Json(Value::String(path.to_string_lossy().into_owned())))
-}
-
-pub async fn stage_compose_attachment(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
-    #[derive(serde::Deserialize)]
-    struct Args {
-        filename: String,
-        bytes: Vec<u8>,
-    }
-    let args: Args = serde_json::from_value(args)
-        .map_err(|e| ApiError::BadRequest(format!("invalid stage_compose_attachment args: {e}")))?;
-    let _guard = COMPOSE_STAGING_LOCK.lock().await;
-    let attachments_dir = state.attachments_dir.clone();
-    let path = run_blocking(move || {
-        stage_compose_attachment_bytes(&attachments_dir, &args.filename, &args.bytes)
-    })
-    .await?;
-    serde_json::to_value(path.to_string_lossy().into_owned()).map_err(ApiError::from_serialize)
-}
-
-pub async fn cleanup_staged_compose_attachment(
-    state: AppStateRef,
-    args: Value,
-) -> Result<Value, ApiError> {
-    #[derive(serde::Deserialize)]
-    struct Args {
-        path: String,
-    }
-    let args: Args = serde_json::from_value(args).map_err(|e| {
-        ApiError::BadRequest(format!(
-            "invalid cleanup_staged_compose_attachment args: {e}"
-        ))
-    })?;
-    let _guard = COMPOSE_STAGING_LOCK.lock().await;
-    let attachments_dir = state.attachments_dir.clone();
-    run_blocking(move || {
-        cleanup_staged_compose_attachment_path(&attachments_dir, Path::new(&args.path))
-    })
-    .await?;
-    Ok(Value::Null)
 }
 
 pub async fn get_attachment_path(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
@@ -610,4 +398,78 @@ fn percent_encode_header_value(bytes: &[u8]) -> String {
         }
     }
     encoded
+}
+
+pub async fn preview_attachment(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        attachment_id: String,
+    }
+    let args: Args = serde_json::from_value(args)
+        .map_err(|e| ApiError::BadRequest(format!("invalid preview_attachment args: {e}")))?;
+    let attachment = state
+        .store
+        .get_attachment(&args.attachment_id)?
+        .ok_or_else(|| PebbleError::Validation("Attachment not found".into()))?;
+    let preview = attachment_preview::preview(state.attachments_dir.clone(), attachment).await?;
+    serde_json::to_value(preview).map_err(ApiError::from_serialize)
+}
+
+pub async fn save_all_attachments(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        message_id: String,
+    }
+    let args: Args = serde_json::from_value(args)
+        .map_err(|e| ApiError::BadRequest(format!("invalid save_all_attachments args: {e}")))?;
+    run_blocking(move || {
+        use std::io::{Read, Write};
+        let attachments = state.store.list_attachments_by_message(&args.message_id)?;
+        if attachments.len() > 1000 { return Err(PebbleError::Validation("Too many attachments (maximum 1000)".into())); }
+        let directory = crate::file_transfers::TransferDirectory::new(&state.config.data_dir)?;
+        let mut results = Vec::new();
+        let mut total = 0u64;
+        for attachment in attachments.into_iter().filter(|a| !a.is_inline) {
+            let safe_name = sanitize_staged_filename(&attachment.filename);
+            let mut end = safe_name.len().min(200);
+            while !safe_name.is_char_boundary(end) { end -= 1; }
+            let safe_name = &safe_name[..end];
+            let mut target = directory.0.join(safe_name);
+            let mut duplicate = 1u32;
+            while target.exists() {
+                let path = Path::new(safe_name);
+                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+                let extension = path.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+                target = directory.0.join(format!("{stem} ({duplicate}){extension}"));
+                duplicate += 1;
+            }
+            let copied = (|| -> Result<(), PebbleError> {
+                let source = attachment_preview::open_attachment_source(&state.attachments_dir, &attachment)?;
+                let total_bytes = source.metadata().map_err(|_| PebbleError::Storage("Could not read attachment size".into()))?.len();
+                let _ = state.emit("attachment:download-progress", serde_json::json!({
+                    "attachment_id": attachment.id, "bytes_copied": 0, "total_bytes": total_bytes,
+                }));
+                let limit = crate::file_transfers::MAX_TRANSFER_BYTES.saturating_sub(total);
+                let mut destination = std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map_err(|_| PebbleError::Storage("Could not prepare attachment download".into()))?;
+                let copied = std::io::copy(&mut source.take(limit + 1), &mut destination).map_err(|_| PebbleError::Storage("Could not prepare attachment download".into()))?;
+                total += copied;
+                if copied > limit { return Err(PebbleError::Validation("Download exceeds 512 MiB".into())); }
+                destination.flush().map_err(|_| PebbleError::Storage("Could not finish attachment download".into()))?;
+                let _ = state.emit("attachment:download-progress", serde_json::json!({
+                    "attachment_id": attachment.id, "bytes_copied": copied, "total_bytes": total_bytes,
+                }));
+                Ok(())
+            })();
+            let (saved_path, error) = match copied {
+                Ok(()) => (Some(target.file_name().unwrap_or_default().to_string_lossy().into_owned()), None),
+                Err(error) => { let _ = std::fs::remove_file(&target); (None, Some(error.to_string())) }
+            };
+            results.push(serde_json::json!({"attachment_id": attachment.id, "filename": attachment.filename, "saved_path": saved_path, "error": error}));
+        }
+        let download = if results.iter().any(|r| !r["saved_path"].is_null()) {
+            let zip = crate::file_transfers::zip_directory(&directory)?;
+            Some(state.file_transfers.register(directory, zip, "attachments.zip".into())?)
+        } else { None };
+        Ok(serde_json::json!({"results": results, "download": download}))
+    }).await
 }

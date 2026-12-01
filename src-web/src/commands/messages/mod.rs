@@ -1,8 +1,13 @@
 pub mod flags;
 pub mod lifecycle;
 pub mod provider_dispatch;
+
 pub mod query;
 pub mod rendering;
+
+pub(crate) use provider_dispatch::{
+    apply_remote_or_queue, connect_remote, execute_mail_op, queue_mail_op, RemoteSession,
+};
 
 pub(crate) use query::{get_message, get_messages_batch, list_messages, list_starred_messages};
 pub(crate) use rendering::{get_message_with_html, get_rendered_html, is_trusted_sender};
@@ -15,111 +20,46 @@ use crate::commands::network::{
     account_proxy_mode_from_auth_value, resolve_mail_proxy_from_mode, AccountProxyMode,
 };
 use crate::state::AppState;
-use pebble_core::{FolderRole, Message, PebbleError};
+use pebble_core::{FolderRole, PebbleError};
 use pebble_crypto::CryptoService;
 use pebble_mail::{GmailProvider, ImapConfig, ImapProvider, OutlookProvider, Pop3Config};
 use pebble_store::Store;
-
-pub(crate) async fn imap_move_tracked(
-    imap: &ImapProvider,
-    store: &Store,
-    message: &Message,
-    source_mailbox: &str,
-    target_mailbox: &str,
-) -> Result<(), PebbleError> {
-    let uid = message
-        .remote_id
-        .parse::<u32>()
-        .map_err(|error| PebbleError::Internal(format!("Invalid IMAP UID: {error}")))?;
-    let header = message
-        .message_id_header
-        .as_deref()
-        .filter(|value| !value.trim().is_empty());
-    let target_uid = if let Some(header) = header {
-        if let Some(source_uid) = imap.find_uid_by_message_id(source_mailbox, header).await? {
-            imap.move_message_with_dedup(source_mailbox, source_uid, target_mailbox, Some(header))
-                .await?;
-            if source_uid != uid {
-                tracing::debug!("Resolved changed IMAP UID for {}", message.id);
-            }
-        }
-        // Also handles a retry after MOVE succeeded but local persistence failed.
-        imap.find_uid_by_message_id(target_mailbox, header)
-            .await?
-            .ok_or_else(|| {
-                PebbleError::Sync("Moved IMAP message was not found in the destination".into())
-            })?
-    } else {
-        let (_, source_raw) = imap
-            .fetch_messages_by_uids(source_mailbox, &[uid])
-            .await?
-            .pop()
-            .ok_or_else(|| PebbleError::Sync("Source IMAP message not found".into()))?;
-        let before: std::collections::HashSet<_> = imap
-            .fetch_all_uids(target_mailbox)
-            .await?
-            .into_iter()
-            .collect();
-        imap.move_message(source_mailbox, uid, target_mailbox)
-            .await?;
-        let added: Vec<_> = imap
-            .fetch_all_uids(target_mailbox)
-            .await?
-            .into_iter()
-            .filter(|uid| !before.contains(uid))
-            .collect();
-        let matching: Vec<_> = imap
-            .fetch_messages_by_uids(target_mailbox, &added)
-            .await?
-            .into_iter()
-            .filter(|(_, raw)| raw == &source_raw)
-            .map(|(uid, _)| uid)
-            .collect();
-        match matching.as_slice() {
-            [uid] => *uid,
-            _ => {
-                return Err(PebbleError::Sync(
-                    "Cannot uniquely resolve moved IMAP message".into(),
-                ))
-            }
-        }
-    };
-    let target_folder = store
-        .list_folders(&message.account_id)?
-        .into_iter()
-        .find(|folder| folder.remote_id == target_mailbox)
-        .ok_or_else(|| PebbleError::Internal("IMAP target folder not found".into()))?;
-    store.move_message_to_folder_with_remote_id(
-        &message.id,
-        &target_folder.id,
-        &target_uid.to_string(),
-    )
-}
 
 pub(crate) fn refresh_search_documents(
     state: &AppState,
     message_ids: &[String],
 ) -> std::result::Result<(), PebbleError> {
-    if message_ids.is_empty() {
-        return Ok(());
-    }
-    state.store.add_search_pending(message_ids, "index")?;
-    for message_id in message_ids {
-        match state.store.get_message(message_id)? {
-            Some(message) if !message.is_deleted => {
-                let folder_ids = state.store.get_message_folder_ids(message_id)?;
-                if folder_ids.is_empty() {
-                    state.search.remove_message(message_id)?;
-                } else {
-                    state.search.index_message(&message, &folder_ids)?;
-                }
-            }
-            Some(_) | None => state.search.remove_message(message_id)?,
+    refresh_search_documents_in(&state.store, &state.search, message_ids)
+}
+
+pub(crate) fn refresh_search_documents_in(
+    store: &Store,
+    search: &pebble_search::TantivySearch,
+    message_ids: &[String],
+) -> Result<(), PebbleError> {
+    crate::blocking::run_blocking_borrowed(|| {
+        if message_ids.is_empty() {
+            return Ok(());
         }
-    }
-    state.search.commit()?;
-    state.store.clear_search_pending(message_ids)?;
-    Ok(())
+        store.add_search_pending(message_ids, "index")?;
+        let _guard = crate::commands::indexing::search_write_guard();
+        for message_id in message_ids {
+            match store.get_message(message_id)? {
+                Some(message) if !message.is_deleted => {
+                    let folder_ids = store.get_message_folder_ids(message_id)?;
+                    if folder_ids.is_empty() {
+                        search.remove_message(message_id)?;
+                    } else {
+                        search.index_message(&message, &folder_ids)?;
+                    }
+                }
+                Some(_) | None => search.remove_message(message_id)?,
+            }
+        }
+        search.commit()?;
+        store.clear_search_pending(message_ids)?;
+        Ok(())
+    })
 }
 
 pub(crate) fn load_imap_config(
@@ -188,13 +128,11 @@ pub(crate) fn load_pop3_config(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum RemoteMutationOutcome {
+pub(crate) enum RemoteMutationOutcome {
     Applied,
     Queued,
     QueuedLocalCommit,
     LocalOnly,
-    #[allow(dead_code)]
-    Failed,
 }
 
 pub(super) fn remote_mutation_allows_local_commit(outcome: RemoteMutationOutcome) -> bool {
@@ -222,41 +160,6 @@ pub(super) fn classify_remote_delete_result(
         Err(error) if permanent && remote_delete_is_already_absent(&error) => Ok(()),
         result => result,
     }
-}
-
-pub(super) fn queue_pending_remote_op(
-    state: &AppState,
-    message: &Message,
-    op_type: &str,
-    payload: serde_json::Value,
-    error: &str,
-) -> std::result::Result<RemoteMutationOutcome, PebbleError> {
-    let payload = serde_json::json!({
-        "provider_account_id": message.account_id,
-        "remote_id": message.remote_id,
-        "op": op_type,
-        "payload": payload,
-    });
-    let op_id = state.store.insert_pending_mail_op(
-        &message.account_id,
-        &message.id,
-        op_type,
-        &payload.to_string(),
-    )?;
-    state.store.mark_pending_mail_op_failed(&op_id, error)?;
-    Ok(RemoteMutationOutcome::Queued)
-}
-
-pub(super) fn queue_pending_remote_op_for_local_commit(
-    state: &AppState,
-    message: &Message,
-    op_type: &str,
-    payload: serde_json::Value,
-    error: &str,
-) -> std::result::Result<RemoteMutationOutcome, PebbleError> {
-    let outcome = queue_pending_remote_op(state, message, op_type, payload, error)?;
-    debug_assert_eq!(outcome, RemoteMutationOutcome::Queued);
-    Ok(RemoteMutationOutcome::QueuedLocalCommit)
 }
 
 pub(super) fn queued_remote_error(op_type: &str, error: &str) -> PebbleError {
@@ -287,7 +190,12 @@ pub(super) async fn connect_imap(
     state: &AppState,
     account_id: &str,
 ) -> std::result::Result<ImapProvider, PebbleError> {
-    let imap_config = load_imap_config(&state.store, &state.crypto, account_id)?;
+    let store = state.store.clone();
+    let crypto = state.crypto.clone();
+    let account_id = account_id.to_owned();
+    let imap_config =
+        crate::blocking::run_blocking_core(move || load_imap_config(&store, &crypto, &account_id))
+            .await?;
     let provider = ImapProvider::new(imap_config);
     provider.connect().await?;
     Ok(provider)
@@ -304,16 +212,19 @@ pub(super) fn remove_search_documents(
     state: &AppState,
     message_ids: &[String],
 ) -> std::result::Result<(), PebbleError> {
-    if message_ids.is_empty() {
-        return Ok(());
-    }
-    state.store.add_search_pending(message_ids, "remove")?;
-    for message_id in message_ids {
-        state.search.remove_message(message_id)?;
-    }
-    state.search.commit()?;
-    state.store.clear_search_pending(message_ids)?;
-    Ok(())
+    crate::blocking::run_blocking_borrowed(|| {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        state.store.add_search_pending(message_ids, "remove")?;
+        let _guard = crate::commands::indexing::search_write_guard();
+        for message_id in message_ids {
+            state.search.remove_message(message_id)?;
+        }
+        state.search.commit()?;
+        state.store.clear_search_pending(message_ids)?;
+        Ok(())
+    })
 }
 
 pub(super) fn find_folder_by_role(
@@ -321,10 +232,12 @@ pub(super) fn find_folder_by_role(
     account_id: &str,
     role: FolderRole,
 ) -> std::result::Result<pebble_core::Folder, PebbleError> {
-    state
-        .store
-        .find_folder_by_role(account_id, role.clone())?
-        .ok_or_else(|| PebbleError::Internal(format!("No {:?} folder found", role)))
+    crate::blocking::run_blocking_borrowed(|| {
+        state
+            .store
+            .find_folder_by_role(account_id, role.clone())?
+            .ok_or_else(|| PebbleError::Internal(format!("No {:?} folder found", role)))
+    })
 }
 
 pub(super) fn find_message_folder(
@@ -332,19 +245,21 @@ pub(super) fn find_message_folder(
     message_id: &str,
     account_id: &str,
 ) -> std::result::Result<pebble_core::Folder, PebbleError> {
-    let folder_ids = state.store.get_message_folder_ids(message_id)?;
-    if folder_ids.is_empty() {
-        return Err(PebbleError::Internal(
-            "Message not found in any folder".to_string(),
-        ));
-    }
-    let folders = state.store.list_folders(account_id)?;
-    for folder_id in &folder_ids {
-        if let Some(folder) = folders.iter().find(|folder| &folder.id == folder_id) {
-            return Ok(folder.clone());
+    crate::blocking::run_blocking_borrowed(|| {
+        let folder_ids = state.store.get_message_folder_ids(message_id)?;
+        if folder_ids.is_empty() {
+            return Err(PebbleError::Internal(
+                "Message not found in any folder".to_string(),
+            ));
         }
-    }
-    Err(PebbleError::Internal(
-        "Message folder not found".to_string(),
-    ))
+        let folders = state.store.list_folders(account_id)?;
+        for folder_id in &folder_ids {
+            if let Some(folder) = folders.iter().find(|folder| &folder.id == folder_id) {
+                return Ok(folder.clone());
+            }
+        }
+        Err(PebbleError::Internal(
+            "Message folder not found".to_string(),
+        ))
+    })
 }

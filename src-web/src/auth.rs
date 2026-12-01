@@ -66,8 +66,12 @@ pub fn validate_token(token: &str, secret: &str) -> Result<Claims, String> {
 }
 
 /// handler 内鉴权：命令路由统一走 POST /api/v1/command/{name}，
-/// login 为公开命令，其余命令在此校验 Bearer token。
+/// 启动状态、登录和健康检查为公开命令；业务命令在此校验 Bearer token。
 pub fn require_auth(state: &AppStateRef, headers: &HeaderMap) -> Result<(), ApiError> {
+    require_auth_with_secret(&state.config.jwt_secret, headers)
+}
+
+pub(crate) fn require_auth_with_secret(secret: &str, headers: &HeaderMap) -> Result<(), ApiError> {
     let token = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -75,12 +79,12 @@ pub fn require_auth(state: &AppStateRef, headers: &HeaderMap) -> Result<(), ApiE
     let Some(token) = token else {
         return Err(ApiError::Unauthorized("missing bearer token".to_string()));
     };
-    validate_token(token, &state.config.jwt_secret)
+    validate_token(token, secret)
         .map(|_| ())
         .map_err(|e| ApiError::Unauthorized(format!("invalid token: {e}")))
 }
 
-/// 命令接口专用类型（计划书 §20）：避免与核心 crate 类型同义重复定义。
+/// Web 登录请求，与邮件账户凭据分开处理。
 #[derive(Deserialize)]
 pub struct LoginRequest {
     pub password: String,

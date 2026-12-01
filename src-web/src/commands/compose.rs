@@ -1,3 +1,11 @@
+use axum::{
+    extract::{Multipart, State},
+    http::HeaderMap,
+    Json,
+};
+use std::path::{Path, PathBuf};
+use tokio::sync::Mutex;
+
 use crate::commands::oauth::ensure_account_oauth_auth;
 use pebble_core::traits::{MailTransport, OutgoingMessage};
 use pebble_core::{
@@ -8,15 +16,16 @@ use pebble_mail::smtp::SmtpSender;
 use pebble_mail::{GmailProvider, OutlookProvider, SmtpConfig};
 use serde_json::Value;
 
+use crate::auth;
 use crate::blocking::{run_blocking, run_blocking_core};
 use crate::commands::accounts::StoredMailConfig;
 use crate::commands::attachments::{
-    cleanup_local_attachment_records, stage_local_attachment_records,
-    validate_staged_attachment_paths,
+    cleanup_staged_attachment_records, sanitize_staged_filename, stage_local_attachment_records,
 };
 use crate::commands::encrypted_store;
+use crate::commands::messages::refresh_search_document;
+use crate::commands::pending_mail_ops::emit_pending_ops_changed;
 use crate::error::ApiError;
-use crate::events;
 use crate::state::{AppState, AppStateRef};
 
 // 与桌面端 compose.rs 对齐的本地外发文件夹状态。
@@ -78,15 +87,15 @@ fn parse_recipients(addresses: Vec<String>) -> Vec<EmailAddress> {
 
 /// 读取账户 SMTP 配置（auth_data 解密）。
 /// 加载账户 SMTP 配置并按代理模式解析生效代理（Inherit→账户或全局代理）。
-pub(crate) fn load_smtp_config(
-    state: &AppState,
+fn load_smtp_config(
+    store: &pebble_store::Store,
+    crypto: &pebble_crypto::CryptoService,
     account_id: &str,
 ) -> Result<SmtpConfig, PebbleError> {
-    let decrypted =
-        encrypted_store::load_account_auth_data(&state.crypto, &state.store, account_id)?
-            .ok_or_else(|| {
-                PebbleError::Internal(format!("No auth data found for account {account_id}"))
-            })?;
+    let decrypted = encrypted_store::load_account_auth_data(crypto, store, account_id)?
+        .ok_or_else(|| {
+            PebbleError::Internal(format!("No auth data found for account {account_id}"))
+        })?;
     let config: serde_json::Value = serde_json::from_slice(&decrypted)
         .map_err(|e| PebbleError::Internal(format!("Failed to parse decrypted config: {e}")))?;
     let stored: StoredMailConfig = serde_json::from_value(
@@ -98,12 +107,8 @@ pub(crate) fn load_smtp_config(
     .map_err(|e| PebbleError::Internal(format!("Failed to deserialize SMTP config: {e}")))?;
     let mut smtp = stored.into_smtp();
     let mode = crate::commands::network::account_proxy_mode_from_auth_value(&config);
-    smtp.proxy = crate::commands::network::resolve_mail_proxy_from_mode(
-        &state.crypto,
-        &state.store,
-        mode,
-        smtp.proxy,
-    )?;
+    smtp.proxy =
+        crate::commands::network::resolve_mail_proxy_from_mode(crypto, store, mode, smtp.proxy)?;
     Ok(smtp)
 }
 
@@ -182,7 +187,7 @@ fn prepare_outgoing_send_locally(
     ) {
         Ok(op_id) => op_id,
         Err(error) => {
-            cleanup_local_attachment_records(&attachment_records);
+            cleanup_staged_attachment_records(&attachment_records);
             return Err(error);
         }
     };
@@ -320,13 +325,21 @@ pub(crate) async fn prepare_send_transport(
     match account.provider {
         ProviderType::Gmail => {
             let auth = ensure_account_oauth_auth(state, &account.id, "gmail").await?;
-            let identity = super::oauth::fetch_mailbox_identity("gmail", &auth).await?;
-            state.store.apply_verified_oauth_identity(
-                &account.id,
-                &account.email,
-                &identity,
-                false,
-            )?;
+            let identity = super::oauth::fetch_mailbox_identity(state, "gmail", &auth).await?;
+            run_blocking_core({
+                let store = state.store.clone();
+                let account = account.clone();
+                let identity = identity.clone();
+                move || {
+                    store.apply_verified_oauth_identity(
+                        &account.id,
+                        &account.email,
+                        &identity,
+                        false,
+                    )
+                }
+            })
+            .await?;
             from.address = identity.email;
             Ok((
                 PreparedSendTransport::Gmail(GmailProvider::new_with_proxy(
@@ -338,13 +351,21 @@ pub(crate) async fn prepare_send_transport(
         }
         ProviderType::Outlook => {
             let auth = ensure_account_oauth_auth(state, &account.id, "outlook").await?;
-            let identity = super::oauth::fetch_mailbox_identity("outlook", &auth).await?;
-            state.store.apply_verified_oauth_identity(
-                &account.id,
-                &account.email,
-                &identity,
-                false,
-            )?;
+            let identity = super::oauth::fetch_mailbox_identity(state, "outlook", &auth).await?;
+            run_blocking_core({
+                let store = state.store.clone();
+                let account = account.clone();
+                let identity = identity.clone();
+                move || {
+                    store.apply_verified_oauth_identity(
+                        &account.id,
+                        &account.email,
+                        &identity,
+                        false,
+                    )
+                }
+            })
+            .await?;
             from = EmailAddress {
                 name: identity.display_name,
                 address: identity.email,
@@ -359,7 +380,11 @@ pub(crate) async fn prepare_send_transport(
             ))
         }
         ProviderType::Imap | ProviderType::Pop3 => {
-            let smtp_config = load_smtp_config(state, &account.id)?;
+            let store = state.store.clone();
+            let crypto = state.crypto.clone();
+            let account_id = account.id.clone();
+            let smtp_config =
+                run_blocking_core(move || load_smtp_config(&store, &crypto, &account_id)).await?;
             Ok((
                 PreparedSendTransport::Smtp(SmtpSender::new(
                     smtp_config.host,
@@ -376,63 +401,43 @@ pub(crate) async fn prepare_send_transport(
     }
 }
 
-/// 同步外发消息到搜索索引（与桌面端 refresh_search_document 等价）。
-fn refresh_search_document(state: &AppStateRef, message_id: &str) -> Result<(), PebbleError> {
-    let ids = vec![message_id.to_string()];
-    state.store.add_search_pending(&ids, "index")?;
-    match state.store.get_message(message_id)? {
-        Some(message) if !message.is_deleted => {
-            let folder_ids = state.store.get_message_folder_ids(message_id)?;
-            if folder_ids.is_empty() {
-                state.search.remove_message(message_id)?;
-            } else {
-                state.search.index_message(&message, &folder_ids)?;
-            }
-        }
-        Some(_) | None => {
-            state.search.remove_message(message_id)?;
-        }
-    }
-    state.search.commit()?;
-    state.store.clear_search_pending(&ids)?;
-    Ok(())
-}
-
-fn emit_pending_ops_changed(state: &AppStateRef) {
-    let _ = state.ws_broadcast.send(pending_ops_changed_event());
-}
-
-fn pending_ops_changed_event() -> String {
-    serde_json::json!({
-        "type": events::MAIL_PENDING_OPS_CHANGED,
-        "payload": serde_json::Value::Null,
-    })
-    .to_string()
-}
-
 /// 发送邮件：验证发件身份后复用共享 SMTP/Gmail/Outlook transport。
 /// 暂存附件先复制到本地外发记录，再由 SMTP 发送；pending op 状态机与桌面端一致。
-pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
-    #[derive(serde::Deserialize)]
-    struct Args {
-        account_id: String,
-        to: Vec<String>,
-        cc: Vec<String>,
-        bcc: Vec<String>,
-        subject: String,
-        body_text: String,
-        #[serde(default)]
-        body_html: Option<String>,
-        #[serde(default)]
-        in_reply_to: Option<String>,
-        #[serde(default)]
-        attachment_paths: Option<Vec<String>>,
-    }
-    let args: Args = serde_json::from_value(args)
-        .map_err(|e| ApiError::BadRequest(format!("invalid send_email args: {e}")))?;
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SendDispatchOutcome {
+    Accepted,
+    Review,
+}
 
+#[derive(serde::Deserialize)]
+pub(crate) struct SendEmailRequest {
+    pub(crate) account_id: String,
+    pub(crate) to: Vec<String>,
+    pub(crate) cc: Vec<String>,
+    pub(crate) bcc: Vec<String>,
+    pub(crate) subject: String,
+    pub(crate) body_text: String,
+    #[serde(default)]
+    pub(crate) body_html: Option<String>,
+    #[serde(default)]
+    pub(crate) in_reply_to: Option<String>,
+    #[serde(default)]
+    pub(crate) attachment_paths: Option<Vec<String>>,
+}
+
+pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    let request = serde_json::from_value(args)
+        .map_err(|e| ApiError::BadRequest(format!("invalid send_email args: {e}")))?;
+    dispatch_send_email(state, request).await?;
+    Ok(Value::Null)
+}
+
+pub(crate) async fn dispatch_send_email(
+    state: AppStateRef,
+    args: SendEmailRequest,
+) -> Result<SendDispatchOutcome, PebbleError> {
     let state_for_account = state.clone();
-    let account = run_blocking(move || {
+    let account = run_blocking_core(move || {
         state_for_account
             .store
             .get_account(&args.account_id)?
@@ -460,7 +465,7 @@ pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiErr
     let prepared = {
         let state_for_prepare = state.clone();
         let account_for_prepare = account.clone();
-        run_blocking(move || {
+        run_blocking_core(move || {
             prepare_outgoing_send_locally(&state_for_prepare, &account_for_prepare, &outgoing)
         })
         .await?
@@ -501,7 +506,7 @@ pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiErr
                         prepared.op_id
                     );
                 }
-                return Ok(Value::Null);
+                return Ok(SendDispatchOutcome::Review);
             }
 
             let finalize_result = run_blocking_core({
@@ -538,10 +543,10 @@ pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiErr
                     );
                 }
             } else if prepared.delete_placeholder_after_send {
-                cleanup_local_attachment_records(&prepared.attachments);
+                cleanup_staged_attachment_records(&prepared.attachments);
             }
             emit_pending_ops_changed(&state);
-            Ok(Value::Null)
+            Ok(SendDispatchOutcome::Accepted)
         }
         Err(error) if send_call_outcome_is_unknown(&error) => {
             let transition = run_blocking_core({
@@ -562,7 +567,7 @@ pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiErr
                 );
             }
             emit_pending_ops_changed(&state);
-            Ok(Value::Null)
+            Ok(SendDispatchOutcome::Review)
         }
         Err(error) => {
             let op_id = prepared.op_id.clone();
@@ -573,7 +578,7 @@ pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiErr
                 state_for_cleanup
                     .store
                     .discard_prepared_outgoing_send(&message_id, &op_id)?;
-                cleanup_local_attachment_records(&attachments);
+                cleanup_staged_attachment_records(&attachments);
                 if let Err(index_error) = refresh_search_document(&state_for_cleanup, &message_id) {
                     tracing::warn!(
                         "Failed to remove discarded outgoing message {message_id} from search: {index_error}"
@@ -589,7 +594,219 @@ pub async fn send_email(state: AppStateRef, args: Value) -> Result<Value, ApiErr
                     prepared.op_id
                 );
             }
-            Err(ApiError::from_pebble(error))
+            Err(error)
         }
     }
+}
+
+static COMPOSE_STAGING_LOCK: Mutex<()> = Mutex::const_new(());
+
+pub(crate) fn stage_compose_attachment_bytes(
+    attachments_dir: &Path,
+    filename: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, PebbleError> {
+    let staging_dir = attachments_dir.join("compose_staging");
+    std::fs::create_dir_all(&staging_dir).map_err(|e| {
+        PebbleError::Internal(format!(
+            "Failed to create compose attachment staging directory {}: {e}",
+            staging_dir.display()
+        ))
+    })?;
+    let canonical_staging_dir = staging_dir.canonicalize().map_err(|e| {
+        PebbleError::Internal(format!(
+            "Failed to resolve compose attachment staging directory {}: {e}",
+            staging_dir.display()
+        ))
+    })?;
+    let safe_filename = sanitize_staged_filename(filename);
+    let staged_dir = canonical_staging_dir.join(pebble_core::new_id());
+    std::fs::create_dir_all(&staged_dir).map_err(|e| {
+        PebbleError::Internal(format!(
+            "Failed to create compose attachment staging directory {}: {e}",
+            staged_dir.display()
+        ))
+    })?;
+    let staged_path = staged_dir.join(safe_filename);
+    std::fs::write(&staged_path, bytes).map_err(|e| {
+        PebbleError::Internal(format!(
+            "Failed to stage compose attachment {}: {e}",
+            staged_path.display()
+        ))
+    })?;
+    Ok(staged_path)
+}
+
+pub(crate) fn cleanup_staged_compose_attachment_path(
+    attachments_dir: &Path,
+    path: &Path,
+) -> Result<(), PebbleError> {
+    let staging_dir = attachments_dir.join("compose_staging");
+    let canonical_staging_dir = staging_dir.canonicalize().map_err(|e| {
+        PebbleError::Internal(format!(
+            "Failed to resolve compose attachment staging directory {}: {e}",
+            staging_dir.display()
+        ))
+    })?;
+    let canonical_path = path.canonicalize().map_err(|e| {
+        PebbleError::Internal(format!(
+            "Failed to resolve staged compose attachment {}: {e}",
+            path.display()
+        ))
+    })?;
+    let parent = canonical_path.parent().ok_or_else(|| {
+        PebbleError::Validation("Staged compose attachment has no parent directory".to_string())
+    })?;
+    if !canonical_path.starts_with(&canonical_staging_dir)
+        || parent.parent() != Some(canonical_staging_dir.as_path())
+        || !canonical_path.is_file()
+    {
+        return Err(PebbleError::Validation(format!(
+            "Path is not a staged compose attachment: {}",
+            canonical_path.display()
+        )));
+    }
+
+    std::fs::remove_file(&canonical_path).map_err(|e| {
+        PebbleError::Internal(format!(
+            "Failed to remove staged compose attachment {}: {e}",
+            canonical_path.display()
+        ))
+    })?;
+    if let Err(error) = std::fs::remove_dir(parent) {
+        if error.kind() != std::io::ErrorKind::DirectoryNotEmpty
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(PebbleError::Internal(format!(
+                "Failed to remove staged compose attachment directory {}: {error}",
+                parent.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_staged_attachment_paths(
+    attachments_dir: &Path,
+    paths: &[String],
+) -> Result<Vec<String>, PebbleError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let staging_dir = attachments_dir
+        .join("compose_staging")
+        .canonicalize()
+        .map_err(|e| {
+            PebbleError::Internal(format!("Failed to resolve compose staging directory: {e}"))
+        })?;
+    let mut validated = Vec::with_capacity(paths.len());
+    for raw_path in paths {
+        let canonical = Path::new(raw_path).canonicalize().map_err(|e| {
+            PebbleError::Internal(format!("Attachment path not found: {raw_path} ({e})"))
+        })?;
+        let parent = canonical.parent();
+        if !canonical.starts_with(&staging_dir)
+            || parent.and_then(Path::parent) != Some(staging_dir.as_path())
+            || !canonical.is_file()
+        {
+            return Err(PebbleError::Validation(
+                "Attachment path is outside compose staging".to_string(),
+            ));
+        }
+        validated.push(canonical.to_string_lossy().into_owned());
+    }
+    Ok(validated)
+}
+
+/// Browser upload endpoint for compose attachments.
+///
+/// The command-style JSON endpoint remains available for desktop parity, but
+/// browsers must not expand binary data into a JSON number array: that makes
+/// ordinary 25 MiB attachments exceed the server's buffered request limit.
+pub async fn stage_compose_attachment_multipart(
+    State(state): State<AppStateRef>,
+    headers: HeaderMap,
+    mut multipart: Multipart,
+) -> Result<Json<Value>, ApiError> {
+    auth::require_auth(&state, &headers)?;
+
+    let mut filename = None;
+    let mut file_bytes = None;
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|error| ApiError::BadRequest(format!("invalid multipart upload: {error}")))?
+    {
+        let field_name = field.name().map(str::to_owned);
+        let field_filename = field.file_name().map(str::to_owned);
+        match field_name.as_deref() {
+            Some("filename") => {
+                filename = Some(field.text().await.map_err(|error| {
+                    ApiError::BadRequest(format!("invalid attachment filename: {error}"))
+                })?);
+            }
+            Some("file") => {
+                if filename.is_none() {
+                    filename = field_filename;
+                }
+                file_bytes = Some(field.bytes().await.map_err(|error| {
+                    ApiError::BadRequest(format!("invalid attachment bytes: {error}"))
+                })?);
+            }
+            _ => {}
+        }
+    }
+
+    let filename = filename
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "attachment".to_string());
+    let bytes = file_bytes.ok_or_else(|| {
+        ApiError::BadRequest("multipart upload is missing the file field".to_string())
+    })?;
+
+    let _guard = COMPOSE_STAGING_LOCK.lock().await;
+    let attachments_dir = state.attachments_dir.clone();
+    let path =
+        run_blocking(move || stage_compose_attachment_bytes(&attachments_dir, &filename, &bytes))
+            .await?;
+    Ok(Json(Value::String(path.to_string_lossy().into_owned())))
+}
+
+pub async fn stage_compose_attachment(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        filename: String,
+        bytes: Vec<u8>,
+    }
+    let args: Args = serde_json::from_value(args)
+        .map_err(|e| ApiError::BadRequest(format!("invalid stage_compose_attachment args: {e}")))?;
+    let _guard = COMPOSE_STAGING_LOCK.lock().await;
+    let attachments_dir = state.attachments_dir.clone();
+    let path = run_blocking(move || {
+        stage_compose_attachment_bytes(&attachments_dir, &args.filename, &args.bytes)
+    })
+    .await?;
+    serde_json::to_value(path.to_string_lossy().into_owned()).map_err(ApiError::from_serialize)
+}
+
+pub async fn cleanup_staged_compose_attachment(
+    state: AppStateRef,
+    args: Value,
+) -> Result<Value, ApiError> {
+    #[derive(serde::Deserialize)]
+    struct Args {
+        path: String,
+    }
+    let args: Args = serde_json::from_value(args).map_err(|e| {
+        ApiError::BadRequest(format!(
+            "invalid cleanup_staged_compose_attachment args: {e}"
+        ))
+    })?;
+    let _guard = COMPOSE_STAGING_LOCK.lock().await;
+    let attachments_dir = state.attachments_dir.clone();
+    run_blocking(move || {
+        cleanup_staged_compose_attachment_path(&attachments_dir, Path::new(&args.path))
+    })
+    .await?;
+    Ok(Value::Null)
 }

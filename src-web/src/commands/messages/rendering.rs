@@ -11,6 +11,74 @@ use crate::state::AppStateRef;
 
 const MAX_INLINE_EXPANSION_BYTES: usize = 20 * 1024 * 1024;
 
+/// Raster image types an inline (cid:) image may be shown as. SVG is never
+/// inlined (it can carry script and external references).
+const INLINE_IMAGE_TYPES: [&str; 5] = [
+    "image/png",
+    "image/jpeg",
+    "image/gif",
+    "image/webp",
+    "image/bmp",
+];
+
+/// The declared MIME type, with parameters dropped and common non-standard
+/// aliases (`image/jpg`, `image/x-png`…) mapped to their standard names.
+fn normalize_image_mime(declared: &str) -> String {
+    let base = declared
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    match base.as_str() {
+        "image/jpg" | "image/pjpeg" => "image/jpeg".to_string(),
+        "image/x-png" => "image/png".to_string(),
+        "image/x-bmp" | "image/x-ms-bmp" => "image/bmp".to_string(),
+        _ => base,
+    }
+}
+
+/// Raster format from the file's leading bytes, for parts sent as
+/// `application/octet-stream` or another generic type.
+fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+/// Key for matching a `cid:` reference to a Content-ID: angle brackets and
+/// whitespace dropped, %XX escapes decoded (cid URLs may be URL-encoded, RFC
+/// 2392) and case folded, since mailers disagree on both.
+fn normalize_cid(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches(['<', '>']).trim();
+    let bytes = trimmed.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(value) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                decoded.push(value);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&decoded).to_lowercase()
+}
+
 fn resolve_inline_images(
     store: &Store,
     root: &Path,
@@ -29,11 +97,10 @@ fn resolve_inline_images(
         let Some(cid) = attachment.content_id else {
             continue;
         };
-        let mime = attachment.mime_type.to_ascii_lowercase();
-        if !matches!(
-            mime.as_str(),
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "image/bmp"
-        ) {
+        let declared = normalize_image_mime(&attachment.mime_type);
+        // Declared SVG or another non-raster image type: never inlined. Generic
+        // types (octet-stream…) are decided from the bytes below.
+        if declared.starts_with("image/") && !INLINE_IMAGE_TYPES.contains(&declared.as_str()) {
             continue;
         }
         let Some(path) = attachment.local_path else {
@@ -54,10 +121,17 @@ fn resolve_inline_images(
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
+        let mime = if INLINE_IMAGE_TYPES.contains(&declared.as_str()) {
+            declared.as_str()
+        } else if let Some(sniffed) = sniff_image_mime(&bytes) {
+            sniffed
+        } else {
+            continue;
+        };
         total_size += bytes.len() as u64;
         images.insert(
-            cid.trim().trim_matches(['<', '>']).to_string(),
-            format!("data:{mime};base64,{}", STANDARD.encode(bytes)),
+            normalize_cid(&cid),
+            format!("data:{mime};base64,{}", STANDARD.encode(&bytes)),
         );
     }
     let mut expanded_bytes = 0;
@@ -70,8 +144,8 @@ fn resolve_inline_images(
                         .get(..4)
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("cid:"))
                     {
-                        let cid = src[4..].trim().trim_matches(['<', '>']);
-                        if let Some(data) = images.get(cid).filter(|data| {
+                        let cid = normalize_cid(&src[4..]);
+                        if let Some(data) = images.get(&cid).filter(|data| {
                             data.len() <= MAX_INLINE_EXPANSION_BYTES - expanded_bytes
                         }) {
                             element.set_attribute("src", data)?;
@@ -90,7 +164,7 @@ fn resolve_inline_images(
     Ok(())
 }
 
-/// 渲染消息 HTML（隐私模式清洗）。与桌面端一致：信任列表中的发件人可降为 LoadOnce。
+/// 按共享隐私模式和账户的发件人信任设置渲染邮件 HTML。
 pub async fn get_rendered_html(state: AppStateRef, args: Value) -> Result<Value, ApiError> {
     #[derive(serde::Deserialize)]
     struct Args {
@@ -159,26 +233,38 @@ pub async fn is_trusted_sender(state: AppStateRef, args: Value) -> Result<Value,
     serde_json::to_value(trusted).map_err(ApiError::from_serialize)
 }
 
-/// 与桌面端 rendering.rs 相同的隐私模式解析。
 fn resolve_privacy_mode(
-    store: &pebble_store::Store,
+    store: &Store,
     message: &Message,
     privacy_mode: PrivacyMode,
-) -> Result<PrivacyMode, pebble_core::PebbleError> {
+) -> std::result::Result<PrivacyMode, PebbleError> {
+    // Mail without a sender address can't be trusted: a trust saved for ""
+    // would cover every such message in the account.
+    if message.from_address.trim().is_empty() {
+        return Ok(match privacy_mode {
+            PrivacyMode::Off => PrivacyMode::Off,
+            PrivacyMode::LoadOnce => PrivacyMode::LoadOnce,
+            _ => PrivacyMode::Strict,
+        });
+    }
+    // Trust is only what the user saved for this sender: "images" loads
+    // remote images, "all" (Trust sender) also lets trackers through.
+    // Trackers in CSS and external stylesheets stay blocked either way.
+    let trusted = |stored: Option<TrustType>, untrusted: PrivacyMode| match stored {
+        Some(TrustType::All) => PrivacyMode::TrustSender(message.from_address.clone()),
+        Some(TrustType::Images) => PrivacyMode::LoadOnce,
+        None => untrusted,
+    };
     match privacy_mode {
         PrivacyMode::Strict | PrivacyMode::LoadOnce => {
-            match store.is_trusted_sender(&message.account_id, &message.from_address)? {
-                Some(TrustType::All | TrustType::Images) => Ok(PrivacyMode::LoadOnce),
-                None => Ok(privacy_mode),
-            }
+            let stored = store.is_trusted_sender(&message.account_id, &message.from_address)?;
+            Ok(trusted(stored, privacy_mode))
         }
         PrivacyMode::TrustSender(sender)
             if sender.eq_ignore_ascii_case(message.from_address.trim()) =>
         {
-            match store.is_trusted_sender(&message.account_id, &message.from_address)? {
-                Some(TrustType::All | TrustType::Images) => Ok(PrivacyMode::LoadOnce),
-                None => Ok(PrivacyMode::Strict),
-            }
+            let stored = store.is_trusted_sender(&message.account_id, &message.from_address)?;
+            Ok(trusted(stored, PrivacyMode::Strict))
         }
         PrivacyMode::TrustSender(_) => Ok(PrivacyMode::Strict),
         PrivacyMode::Off => Ok(PrivacyMode::Off),

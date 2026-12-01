@@ -24,6 +24,8 @@ const DESKTOP_ONLY_COMMANDS: Record<string, DesktopCommandHandler> = {
   set_web_keep_running_in_background: () => {
     throw new Error("Close behavior is only available in the desktop app");
   },
+  send_control_exit_pending: () => false,
+  resolve_send_control_exit: () => undefined,
   set_tray_menu_labels: () => undefined,
   take_pending_mailto_urls: () => [],
   open_default_mail_settings: () => {

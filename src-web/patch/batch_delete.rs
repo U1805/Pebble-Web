@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use pebble_core::{Folder, FolderRole, Message, PebbleError};
+use pebble_store::pending_ops::{DeleteOp, MailOp};
 use pebble_store::Store;
-use serde_json::{json, Value};
 
 #[derive(Clone, Debug)]
 enum DeleteDisposition {
@@ -49,43 +49,26 @@ impl BatchDeletePlan {
         Ok(Self { dispositions })
     }
 
-    pub(crate) fn is_permanent(&self, message_id: &str) -> bool {
-        matches!(
-            self.dispositions.get(message_id),
-            Some(DeleteDisposition::Permanent { .. })
-        )
-    }
-
-    pub(crate) fn pending_op_type(&self, message_id: &str) -> &'static str {
-        if self.is_permanent(message_id) {
-            "delete_permanent"
+    pub(crate) fn mail_op(&self, message_id: &str) -> MailOp {
+        let (source, trash, permanent) = match self.dispositions.get(message_id) {
+            Some(DeleteDisposition::MoveToTrash { source, trash }) => {
+                (source.as_ref(), Some(trash), false)
+            }
+            Some(DeleteDisposition::Permanent { source }) => (Some(source), None, true),
+            Some(DeleteDisposition::SoftDelete { source }) => (source.as_ref(), None, false),
+            None => (None, None, false),
+        };
+        let op = DeleteOp {
+            source_folder_id: source.map(|f| f.id.clone()),
+            source_folder_remote_id: source.map(|f| f.remote_id.clone()),
+            trash_folder_id: trash.map(|f| f.id.clone()),
+            trash_folder_remote_id: trash.map(|f| f.remote_id.clone()),
+            permanent: Some(permanent),
+        };
+        if permanent {
+            MailOp::DeletePermanent(op)
         } else {
-            "delete"
-        }
-    }
-
-    pub(crate) fn pending_payload(&self, message_id: &str) -> Value {
-        match self.dispositions.get(message_id) {
-            Some(DeleteDisposition::MoveToTrash { source, trash }) => json!({
-                "trash": true,
-                "source_folder_id": source.as_ref().map(|folder| folder.id.as_str()),
-                "source_folder_remote_id": source.as_ref().map(|folder| folder.remote_id.as_str()),
-                "trash_folder_id": trash.id,
-                "trash_folder_remote_id": trash.remote_id,
-                "permanent": false,
-            }),
-            Some(DeleteDisposition::Permanent { source }) => json!({
-                "source_folder_id": source.id,
-                "source_folder_remote_id": source.remote_id,
-                "permanent": true,
-            }),
-            Some(DeleteDisposition::SoftDelete { source }) => json!({
-                "trash": true,
-                "source_folder_id": source.as_ref().map(|folder| folder.id.as_str()),
-                "source_folder_remote_id": source.as_ref().map(|folder| folder.remote_id.as_str()),
-                "permanent": false,
-            }),
-            None => json!({ "trash": true, "permanent": false }),
+            MailOp::Delete(op)
         }
     }
 
@@ -96,6 +79,19 @@ impl BatchDeletePlan {
     ) -> Result<BatchDeleteFinalize, PebbleError> {
         let mut visible_ids = Vec::new();
         let mut removed_ids = Vec::new();
+
+        // Keep the shared store's transaction across every soft-delete chunk.
+        let soft_delete_ids: Vec<String> = message_ids
+            .iter()
+            .filter(|id| {
+                matches!(
+                    self.dispositions.get(*id),
+                    Some(DeleteDisposition::SoftDelete { .. }) | None
+                )
+            })
+            .cloned()
+            .collect();
+        store.bulk_soft_delete(&soft_delete_ids)?;
 
         for message_id in message_ids {
             match self.dispositions.get(message_id) {
@@ -108,7 +104,6 @@ impl BatchDeletePlan {
                     removed_ids.push(message_id.clone());
                 }
                 Some(DeleteDisposition::SoftDelete { .. }) | None => {
-                    store.soft_delete_message(message_id)?;
                     removed_ids.push(message_id.clone());
                 }
             }

@@ -1,5 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useTranslation } from "react-i18next";
+import Button from "@/components/ui/Button";
+import Input from "@/components/ui/Input";
 import { loginWeb } from "../runtime/login";
 
 export default function LoginPage({ onSuccess }: { onSuccess: () => void }) {
@@ -23,79 +25,29 @@ export default function LoginPage({ onSuccess }: { onSuccess: () => void }) {
   }
 
   return (
-    <div
-      className="flex h-screen w-full items-center justify-center"
-      style={{
-        backgroundColor: "var(--color-bg, #fff)",
-        color: "var(--color-text-primary, #111)",
-      }}
-    >
-      <form
-        onSubmit={handleSubmit}
-        style={{
-          width: 320,
-          padding: 32,
-          borderRadius: 12,
-          border: "1px solid var(--color-border, #e5e7eb)",
-          backgroundColor: "var(--color-bg-raised, #fff)",
-          boxShadow: "0 8px 24px rgba(0,0,0,0.06)",
-        }}
-      >
-        <h1 style={{ margin: "0 0 4px", fontSize: 20, fontWeight: 700 }}>Pebble</h1>
-        <p style={{ margin: "0 0 20px", fontSize: 13, color: "var(--color-text-secondary, #666)" }}>
-          {t("login.signIn", "Sign in to access your mail")}
-        </p>
-
-        <label
-          htmlFor="pebble-password"
-          style={{ display: "block", marginBottom: 6, fontSize: 13, fontWeight: 600 }}
-        >
+    <div className="web-login">
+      <form className="web-login__form" onSubmit={handleSubmit} aria-busy={submitting}>
+        <h1>Pebble</h1>
+        <p className="web-login__description">{t("login.signIn", "Sign in to access your mail")}</p>
+        <label className="field__label" htmlFor="pebble-password">
           {t("login.password", "Password")}
         </label>
-        <input
+        <Input
           id="pebble-password"
           type="password"
+          size="lg"
+          autoComplete="current-password"
           autoFocus
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           placeholder="••••••••"
-          style={{
-            width: "100%",
-            boxSizing: "border-box",
-            padding: "10px 12px",
-            borderRadius: 8,
-            border: "1px solid var(--color-border, #d1d5db)",
-            fontSize: 14,
-            backgroundColor: "var(--color-bg, #fff)",
-            color: "var(--color-text-primary, #111)",
-          }}
+          invalid={!!error}
+          aria-describedby={error ? "web-login-error" : undefined}
         />
-
-        {error && (
-          <p role="alert" style={{ margin: "10px 0 0", fontSize: 13, color: "var(--color-danger, #dc2626)" }}>
-            {error}
-          </p>
-        )}
-
-        <button
-          type="submit"
-          disabled={submitting || !password}
-          style={{
-            marginTop: 20,
-            width: "100%",
-            padding: "10px 12px",
-            borderRadius: 8,
-            border: "none",
-            fontSize: 14,
-            fontWeight: 600,
-            cursor: "pointer",
-            color: "#fff",
-            backgroundColor: "var(--color-accent, #2563eb)",
-            opacity: submitting ? 0.7 : 1,
-          }}
-        >
+        {error && <p id="web-login-error" role="alert" className="field__error">{error}</p>}
+        <Button type="submit" variant="primary" size="lg" loading={submitting} disabled={!password}>
           {submitting ? t("login.signingIn", "Signing in…") : t("login.submit", "Sign in")}
-        </button>
+        </Button>
       </form>
     </div>
   );

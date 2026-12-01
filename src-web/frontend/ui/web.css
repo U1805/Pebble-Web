@@ -3,3 +3,28 @@
 html[data-pebble-platform="web"] .app-shell > [data-tauri-drag-region] {
   display: none !important;
 }
+
+.web-login {
+  display: grid;
+  place-items: center;
+  min-height: 100dvh;
+  padding: var(--space-4);
+  background: var(--color-canvas);
+  color: var(--color-text-primary);
+}
+.web-login__form {
+  width: min(100%, 384px);
+  padding: var(--space-8);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-lg);
+  background: var(--color-surface-raised);
+  box-shadow: var(--shadow-raised);
+}
+.web-login__form h1 { margin: 0; font-size: var(--font-xl); font-weight: var(--weight-semibold); }
+.web-login__description { margin: var(--space-1) 0 var(--space-5); color: var(--color-text-secondary); }
+.web-login__form .input { width: 100%; }
+.web-login__form .btn { width: 100%; margin-top: var(--space-5); }
+/* Keep the measured drag preview aligned with cards for keyboard sorting. */
+html[data-pebble-platform="web"] .kanban-card--overlay {
+  transform: none;
+}

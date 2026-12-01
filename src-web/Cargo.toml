@@ -15,10 +15,14 @@ pebble-rules = { path = "../crates/pebble-rules" }
 pebble-privacy = { path = "../crates/pebble-privacy" }
 pebble-translate = { path = "../crates/pebble-translate" }
 pebble-oauth = { path = "../crates/pebble-oauth" }
+pebble-webdav = { path = "../crates/pebble-webdav" }
+pebble-notify = { path = "../crates/pebble-notify" }
+pebble-mcp = { path = "../crates/pebble-mcp" }
 oauth2 = "5"
 
 axum = { version = "0.8", features = ["ws", "multipart"] }
 tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
+tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
@@ -29,17 +33,23 @@ jsonwebtoken = "9"
 argon2 = "0.5"
 hex = { workspace = true }
 rand = { workspace = true }
-tokio-util = { version = "0.7", features = ["io"] }
+tokio-util = { version = "0.7", features = ["io", "rt"] }
 reqwest = { workspace = true }
 semver = { workspace = true }
 url = "2"
+regex = "1"
 base64 = "0.22"
 lol_html = { workspace = true }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+lettre = { workspace = true }
+sha2 = "0.10.9"
+chrono = { version = "0.4.44", default-features = false, features = ["std", "clock"] }
+zip = { version = "2", default-features = false }
 
 [dev-dependencies]
-tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 uuid = { workspace = true }
+rusqlite = { workspace = true }
 
 [build-dependencies]
 serde_json = { workspace = true }

@@ -9,9 +9,9 @@ use serde_json::{json, Value};
 use crate::auth;
 use crate::commands::{
     accounts, advanced_search, appearance, attachments, batch, cloud_sync, compose, contacts,
-    diagnostics, drafts, folder_counts, folders, health, kanban, labels, messages, network, oauth,
-    pending_mail_ops, rules, search, snooze, sync_cmd, threads, translate, trusted_senders,
-    user_data,
+    diagnostics, drafts, folder_counts, folders, health, kanban, labels, messages, network,
+    notifications, oauth, pending_mail_ops, rules, search, snooze, sync_cmd, threads, translate,
+    trusted_senders, user_data,
 };
 use crate::error::ApiError;
 use crate::state::AppStateRef;
@@ -19,142 +19,8 @@ use crate::state::AppStateRef;
 #[cfg(test)]
 mod tests;
 
-/// Web 命令契约的唯一公开清单。
-pub const SUPPORTED_COMMANDS: &[&str] = &[
-    "login",
-    "health_check",
-    "get_profile_storage_namespace",
-    "list_accounts",
-    "add_account",
-    "update_account",
-    "delete_account",
-    "get_account_proxy",
-    "get_account_proxy_setting",
-    "update_account_proxy",
-    "update_account_proxy_setting",
-    "complete_oauth_flow",
-    "preview_oauth_identity",
-    "apply_oauth_identity",
-    "import_background_image",
-    "delete_background_image",
-    "export_backup_file",
-    "preview_backup_file",
-    "import_backup_file",
-    "test_webdav_connection",
-    "backup_to_webdav",
-    "preview_webdav_backup",
-    "restore_from_webdav",
-    "save_auto_backup_config",
-    "load_auto_backup_config",
-    "delete_auto_backup_config",
-    "get_global_proxy",
-    "update_global_proxy",
-    "list_attachments",
-    "list_folders",
-    "get_folder_unread_counts",
-    "get_imap_sync_folders",
-    "update_imap_sync_folders",
-    "list_threads",
-    "list_thread_messages",
-    "list_messages",
-    "list_starred_messages",
-    "get_message",
-    "get_messages_batch",
-    "get_rendered_html",
-    "get_message_with_html",
-    "is_trusted_sender",
-    "get_message_labels",
-    "get_message_labels_batch",
-    "add_message_label",
-    "remove_message_label",
-    "list_labels",
-    "list_trusted_senders",
-    "trust_sender",
-    "remove_trusted_sender",
-    "search_messages",
-    "advanced_search",
-    "send_email",
-    "list_rules",
-    "create_rule",
-    "update_rule",
-    "delete_rule",
-    "list_contacts",
-    "get_contact_by_email",
-    "save_contact",
-    "delete_contact",
-    "set_contact_favorite",
-    "search_contact_suggestions",
-    "suppress_contact_suggestion",
-    "import_contacts_vcard",
-    "export_contacts_vcard",
-    "search_contacts",
-    "test_imap_connection",
-    "test_pop3_connection",
-    "test_account_connection",
-    "read_app_log",
-    "check_for_update",
-    "archive_message",
-    "restore_message",
-    "delete_message",
-    "move_to_folder",
-    "empty_trash",
-    "update_message_flags",
-    "batch_archive",
-    "batch_delete",
-    "batch_mark_read",
-    "batch_star",
-    "trigger_sync",
-    "start_sync",
-    "get_account_sync_range",
-    "update_account_sync_range",
-    "stop_sync",
-    "set_realtime_preference",
-    "reindex_search",
-    "get_pending_mail_ops_summary",
-    "list_pending_mail_ops",
-    "dismiss_failed_pending_mail_ops",
-    "snooze_message",
-    "unsnooze_message",
-    "list_snoozed",
-    "move_to_kanban",
-    "list_kanban_cards",
-    "remove_from_kanban",
-    "list_kanban_context_notes",
-    "set_kanban_context_note",
-    "merge_kanban_context_notes",
-    "get_translate_config",
-    "save_translate_config",
-    "test_translate_connection",
-    "translate_text",
-    "stage_compose_attachment",
-    "cleanup_staged_compose_attachment",
-    "get_attachment_path",
-    "save_draft",
-    "get_draft",
-    "retry_failed_send",
-    "delete_draft",
-    "list_email_templates",
-    "save_email_template",
-    "delete_email_template",
-    "get_email_signature",
-    "set_email_signature",
-    "migrate_email_signature_if_absent",
-    "get_oauth_account_proxy",
-    "get_oauth_account_proxy_setting",
-    "update_oauth_account_proxy",
-    "update_oauth_account_proxy_setting",
-];
-
-fn is_supported_command(command: &str) -> bool {
-    SUPPORTED_COMMANDS.contains(&command)
-}
-
-/// 命令注册表：命令名 → 处理函数。
-///
-/// 计划书 §17/§19 命令风格：POST /api/v1/command/{command}，
-/// 命令名与桌面端 Tauri command 保持一致，减少前端分支代码。
-/// 白名单机制：不允许的命令一律 404，不做动态分发。
-/// login/health_check 为公开命令；其余命令需 Bearer token（auth::require_auth）。
+/// Decode command arguments and authenticate protected commands before dispatch.
+/// `login`, `health_check` and `get_startup_status` are public; the dispatch match defines supported commands.
 pub async fn handle_command(
     State(state): State<AppStateRef>,
     Path(command): Path<String>,
@@ -167,20 +33,43 @@ pub async fn handle_command(
     match command.as_str() {
         "login" => Ok(Json(auth::login(state, args)?)),
         "health_check" => Ok(Json(health::health_check_command(state).await?)),
+        "get_startup_status" => Ok(Json(json!({"stage":"ready"}))),
         _ => {
             auth::require_auth(&state, &headers)?;
-            if !is_supported_command(&command) {
-                return Err(ApiError::NotFound(format!("unknown command: {command}")));
-            }
             dispatch(state, &command, args).await
         }
     }
 }
 
-/// 受保护命令分发。阶段四起按顺序注册：
-/// list_accounts → add_account → list_folders → list_threads → ...
+/// Authenticated command dispatch, grouped by the corresponding Tauri domain.
 async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json<Value>, ApiError> {
     match command {
+        "agent_chat_list" | "agent_chat_send" | "agent_chat_running" | "agent_chat_cancel"
+        | "agent_chat_clear" => Ok(Json(
+            crate::commands::agent_chat::dispatch(state, command, args).await?,
+        )),
+        "create_thread_watch"
+        | "list_thread_watches"
+        | "get_thread_watch_for"
+        | "update_thread_watch"
+        | "cancel_send_follow_up"
+        | "list_agent_events"
+        | "count_unread_agent_events"
+        | "mark_agent_events_read"
+        | "dismiss_agent_event"
+        | "resolve_agent_event" => Ok(Json(
+            crate::commands::agent_feed::dispatch(state, command, args).await?,
+        )),
+        "get_agent_model"
+        | "set_agent_model"
+        | "clear_agent_model"
+        | "import_agent_model_from_translate"
+        | "test_agent_model" => Ok(Json(
+            crate::commands::agent_model::dispatch(state, command, args).await?,
+        )),
+        "set_notification_labels" => Ok(Json(
+            notifications::set_notification_labels(state, args).await?,
+        )),
         "get_profile_storage_namespace" => Ok(Json(Value::String("web".to_string()))),
         "list_accounts" => Ok(Json(accounts::list_accounts(state.clone(), args).await?)),
         "add_account" => Ok(Json(accounts::add_account(state.clone(), args).await?)),
@@ -230,20 +119,24 @@ async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json
         "backup_to_webdav" => Ok(Json(cloud_sync::backup_to_webdav(state, args).await?)),
         "preview_webdav_backup" => Ok(Json(cloud_sync::preview_webdav_backup(state, args).await?)),
         "restore_from_webdav" => Ok(Json(cloud_sync::restore_from_webdav(state, args).await?)),
-        "save_auto_backup_config" => Ok(Json(cloud_sync::save_auto_backup_config(state, args)?)),
-        "load_auto_backup_config" => Ok(Json(cloud_sync::load_auto_backup_config(state, args)?)),
-        "delete_auto_backup_config" => {
-            Ok(Json(cloud_sync::delete_auto_backup_config(state, args)?))
-        }
+        "save_auto_backup_config" => Ok(Json(
+            cloud_sync::save_auto_backup_config(state, args).await?,
+        )),
+        "load_auto_backup_config" => Ok(Json(
+            cloud_sync::load_auto_backup_config(state, args).await?,
+        )),
+        "delete_auto_backup_config" => Ok(Json(
+            cloud_sync::delete_auto_backup_config(state, args).await?,
+        )),
         // 全局网络代理（Web 端真实实现，作用于后端 IMAP/SMTP/连接测试装配）
         "get_global_proxy" => Ok(Json(network::get_global_proxy(state, args).await?)),
         "update_global_proxy" => Ok(Json(network::update_global_proxy(state, args).await?)),
         "list_attachments" => Ok(Json(attachments::list_attachments(state, args).await?)),
-        "stage_compose_attachment" => Ok(Json(
-            attachments::stage_compose_attachment(state, args).await?,
-        )),
+        "stage_compose_attachment" => {
+            Ok(Json(compose::stage_compose_attachment(state, args).await?))
+        }
         "cleanup_staged_compose_attachment" => Ok(Json(
-            attachments::cleanup_staged_compose_attachment(state, args).await?,
+            compose::cleanup_staged_compose_attachment(state, args).await?,
         )),
         "get_attachment_path" => Ok(Json(attachments::get_attachment_path(state, args).await?)),
         "save_draft" | "delete_draft" | "get_draft" => {
@@ -281,6 +174,22 @@ async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json
         "add_message_label" => Ok(Json(labels::add_message_label(state, args).await?)),
         "remove_message_label" => Ok(Json(labels::remove_message_label(state, args).await?)),
         "list_labels" => Ok(Json(labels::list_labels(state, args).await?)),
+        "mcp_get_status" | "mcp_set_enabled" | "mcp_pending_pairs" | "mcp_respond_pair"
+        | "mcp_list_clients" | "mcp_set_grants" | "mcp_revoke" | "mcp_list_audit" => Ok(Json(
+            crate::commands::mcp::dispatch(state, command, args).await?,
+        )),
+        "get_notify_settings"
+        | "set_notify_prefs"
+        | "reset_account_notify_prefs"
+        | "list_sender_prefs"
+        | "set_sender_pref"
+        | "remove_sender_pref"
+        | "list_notification_log"
+        | "list_digest"
+        | "mark_digest_seen"
+        | "notify_feedback" => Ok(Json(
+            crate::commands::smart_notify::dispatch(state, command, args).await?,
+        )),
         "list_trusted_senders" => Ok(Json(
             trusted_senders::list_trusted_senders(state, args).await?,
         )),
@@ -309,6 +218,38 @@ async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json
         )),
         "search_messages" => Ok(Json(search::search_messages(state, args).await?)),
         "advanced_search" => Ok(Json(advanced_search::advanced_search(state, args).await?)),
+        "queue_controlled_send"
+        | "list_controlled_sends"
+        | "restore_controlled_send"
+        | "reschedule_controlled_send"
+        | "delete_controlled_send" => Ok(Json(
+            crate::send_controls::dispatch_command(state, command, args).await?,
+        )),
+        "create_mail_folder"
+        | "rename_mail_folder"
+        | "rename_mail_folder_namespace"
+        | "get_mail_folder_parents"
+        | "get_mail_move_context"
+        | "move_mail_messages" => Ok(Json(
+            crate::commands::folder_management::dispatch_command(state, command, args).await?,
+        )),
+        "mail_archive_choose_files"
+        | "mail_archive_list"
+        | "mail_archive_create"
+        | "mail_archive_folders"
+        | "mail_archive_create_folder"
+        | "mail_archive_messages"
+        | "mail_archive_read"
+        | "mail_archive_update"
+        | "mail_archive_delete"
+        | "mail_archive_cancel"
+        | "mail_archive_import"
+        | "mail_archive_export"
+        | "mail_archive_save_attachment" => Ok(Json(
+            crate::commands::mail_archive::dispatch_command(state, command, args).await?,
+        )),
+        "preview_attachment" => Ok(Json(attachments::preview_attachment(state, args).await?)),
+        "save_all_attachments" => Ok(Json(attachments::save_all_attachments(state, args).await?)),
         "send_email" => Ok(Json(compose::send_email(state, args).await?)),
         "list_rules" => Ok(Json(rules::list_rules(state, args).await?)),
         "create_rule" => Ok(Json(rules::create_rule(state, args).await?)),
@@ -328,13 +269,13 @@ async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json
         "import_contacts_vcard" => Ok(Json(contacts::import_contacts_vcard(state, args).await?)),
         "export_contacts_vcard" => Ok(Json(contacts::export_contacts_vcard(state, args).await?)),
         "search_contacts" => Ok(Json(contacts::search_contacts(state, args).await?)),
-        // 连接测试（A 方案：Web 端真实可用，UI 与桌面同步）
+        // 账户连接测试
         "test_imap_connection" => Ok(Json(accounts::test_imap_connection(state, args).await?)),
         "test_pop3_connection" => Ok(Json(accounts::test_pop3_connection(state, args).await?)),
         "test_account_connection" => {
             Ok(Json(accounts::test_account_connection(state, args).await?))
         }
-        // 诊断日志（A 方案：日志文件化，Web 端可读服务端日志）
+        // 服务端诊断日志
         "read_app_log" => Ok(Json(diagnostics::read_app_log(state, args).await?)),
         // 更新检查（Web 端指向上游 fork Release，真实可用）
         "check_for_update" => Ok(Json(health::check_for_update(state, args).await?)),
@@ -343,13 +284,13 @@ async fn dispatch(state: AppStateRef, command: &str, args: Value) -> Result<Json
         | "empty_trash" => Ok(Json(
             messages::lifecycle::dispatch_command(state, command, args).await?,
         )),
-        "update_message_flags" => Ok(Json(
+        "update_message_flags" | "update_thread_read_flags_in_folders" => Ok(Json(
             messages::flags::dispatch_command(state, command, args).await?,
         )),
         "batch_archive" | "batch_delete" | "batch_mark_read" | "batch_star" => {
             Ok(Json(batch::dispatch_command(state, command, args).await?))
         }
-        // 同步（4.6）与待处理队列
+        // 同步与待处理队列
         "get_account_sync_range" => Ok(Json(sync_cmd::get_account_sync_range(state, args).await?)),
         "update_account_sync_range" => Ok(Json(
             sync_cmd::update_account_sync_range(state, args).await?,
@@ -384,9 +325,4 @@ pub async fn health(State(_state): State<AppStateRef>) -> Json<Value> {
         "service": "pebble-web",
         "version": env!("PEBBLE_APP_VERSION"),
     }))
-}
-
-/// 未匹配路由的统一 404。
-pub async fn not_found() -> ApiError {
-    ApiError::NotFound("not found".to_string())
 }

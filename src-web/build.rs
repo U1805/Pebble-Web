@@ -1,15 +1,6 @@
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    for key in [
-        "GOOGLE_CLIENT_ID",
-        "GOOGLE_CLIENT_SECRET",
-        "MICROSOFT_CLIENT_ID",
-        "MICROSOFT_CLIENT_SECRET",
-        "PEBBLE_OAUTH_REDIRECT_URL",
-    ] {
-        println!("cargo:rerun-if-env-changed={key}");
-    }
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let package_json = manifest_dir
         .parent()

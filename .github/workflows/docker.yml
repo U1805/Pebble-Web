@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Image version, for example 0.1.6
+        description: Image version, for example 0.2.1
         required: true
-        default: 0.1.6
+        default: 0.2.1
 
 concurrency:
   group: container-${{ github.ref }}
@@ -24,8 +24,12 @@ env:
   IMAGE_NAME: ${{ github.repository }}
 
 jobs:
+  verify:
+    uses: ./.github/workflows/web.yml
+
   publish:
     name: Build and publish Web image
+    needs: verify
     runs-on: ubuntu-latest
 
     steps:

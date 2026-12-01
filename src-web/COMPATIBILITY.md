@@ -2,302 +2,120 @@
 
 文档导航：[Web 模块说明](README.md) · [开发与维护指南](DEVELOPMENT.md)。
 
-本文只记录 `src-web` 与 `src-tauri` 之间的**有意差异**和**已确认缺口**。
-
-默认规则如下。
-
-- 业务语义默认以 `src-tauri` 为准，平台差异在本文逐项说明。
-- Web 通过浏览器 transport 提供等价的命令参数、返回值、持久化、远端写回、恢复和事件语义。
-- 业务规则复用共享实现，平台适配集中在 Web 边界。
+本文维护 Tauri/Web 的当前平台差异、上游兼容补丁和已确认缺口。业务语义以当前 Tauri 实现为准，Web 通过平台适配保持参数、结果、持久化、远端写回、恢复和事件等价。
 
 ## 上游兼容补丁
 
-- `src-tauri` 和共享 crates 保持与 QingJ01/Pebble 上游同步。
-- `src-web/patch/` 隔离经测试确认、需要兼容处理的上游问题。
-- `src-web/src` 通过最小接入点调用补丁，保持与 Tauri 实现便于对照的结构。
-- 补丁与上游公开 issue 的行为和根因对应时，文件名使用 `issueNNN_` 前缀；编号补齐三位。其他补丁按功能命名。
+补丁集中在 `src-web/patch/`，通过小范围接入处理经验证的上游问题。命名、准入和移除规则见[开发指南](DEVELOPMENT.md#上游兼容补丁与差异台账)。
 
-当前补丁如下。
+| 补丁 | 适用问题 | Web 行为 |
+| --- | --- | --- |
+| `drafts.rs` | 缺少 Drafts 文件夹时，本地草稿的目录归属为空 | 创建并复用 `__local_drafts__`，保持草稿可见 |
+| `outgoing.rs` | 本地外发占位记录缺少会话归属 | 写入前按共享线程规则计算 `thread_id` |
+| `archive.rs` | IMAP 使用本地 Archive 回退时，服务器原件可能被再次同步为活动记录 | 单封和批量归档使用服务器 Archive 目标，缺少目标时返回操作错误 |
+| `batch_delete.rs` | 批量删除与重放可能错误软删除 Trash 邮件，离线永久删除可能提前清理本地记录 | 普通删除后保持 Trash 可见，服务器确认永久删除后清理本地记录 |
+| `folders.rs` | 首次远端同步前过滤本地目录，影响草稿及外发记录可见性 | 保留本地 Drafts/Outbox/Sent |
+| `sidebar_empty_accounts.ts` | 经典侧栏在多个空账户之间反复切换 | 空文件夹回退到稳定的聚合邮箱 |
+| `thread_read_starred_cache.ts` | 会话已读操作后，星标缓存可能保留旧状态 | 同步刷新星标查询 |
+| `notification_open_selection.ts` | 侧栏初始化文件夹时清空通知打开的邮件选择 | 初始化时保留通知选择，用户切换文件夹时按共享规则清理 |
+| `gmail_oauth.rs` | Gmail 授权请求缺少离线访问参数 | 请求离线访问和授权确认，并校验 refresh token 可用性 |
 
-| 补丁 | 适用场景与问题 | Web 行为 |
-|---|---|---|
-| `drafts.rs` | 账户缺少 Drafts 文件夹时，本地草稿的目录归属为空 | 创建并复用 `__local_drafts__`，使本地草稿在刷新后仍可访问 |
-| `outgoing.rs` | 本地 Outbox/Sent 占位记录的 `thread_id` 为空，影响会话视图与回复归属 | 写入外发占位记录前按共享线程规则计算 `thread_id` |
-| `archive.rs` | IMAP 使用 `__local_archive__` 归档后，服务器 INBOX 原件会被再次同步为活动记录 | 单封和批量归档要求服务器 Archive 目标，缺少目标时返回操作错误 |
-| `batch_delete.rs` | 批量删除在远端移入 Trash 后仍统一软删除本地记录，pending 重放也会把已经位于 Trash 的普通删除误作本地软删除；离线永久删除还可能提前清除本地记录 | 操作前保存源目录语义，普通删除及重放均幂等移动到 Trash 并保持可见，只有原本位于 Trash 且远端确认成功的邮件才硬删除 |
-| `folders.rs` | 首次远端同步前过滤本地目录，影响本地草稿和外发记录的可见性 | 首次同步前保留本地 Drafts/Outbox/Sent |
-| `issue051_cloud_sync_locales.ts` | 自动 WebDAV 备份界面引用中英文 locale 中缺少的文案键，中文界面显示英文 fallback（[issue #51](https://github.com/QingJ01/Pebble/issues/51)） | 在 Web i18n 入口合并缺失的自动备份配置、校验和结果文案 |
-| `sidebar_empty_accounts.ts` | 经典侧栏中，两个账户都尚无文件夹时 SidebarClassic 会在账户间反复自动切换，最终触发 React 最大更新深度错误 | Web 构建时只对 `SidebarClassic.tsx` 把空文件夹回退收敛到稳定的“全部邮箱”，并在上游代码变化时要求重新审查补丁 |
-| `gmail_oauth.rs` | Gmail OAuth 授权请求缺少离线访问参数，refresh token 的获取依赖授权端默认行为 | Gmail 授权请求增加 `access_type=offline` 和 `prompt=consent`，确保首次授权和重新授权都取得 refresh token |
+### 共享层已知限制
 
-共享邮件层的已知限制包括：SMTP 回复邮件缺少 `Message-ID` / `References`、回复后未设置 IMAP `\Answered`，以及 IMAP IDLE 偶发漏掉首次事件。这些行为由共享 crates 负责，Web 统一复用对应的 SMTP/IMAP transport。
+Web 继续复用共享 SMTP/IMAP transport，以下限制随共享实现适用：
+
+- SMTP 回复缺少 `Message-ID` / `References`，回复后未设置 IMAP `\Answered`。
+- IMAP IDLE 偶发漏掉首次事件。
+- IMAP `UID STORE` 的 tagged `NO` / `BAD` 响应可能被视为成功，已读更新与排队依据共享传输层返回值。
+- 已入队操作按同一邮件顺序重放，后续直接在线命令可能先执行。邮件发生排队移动时，等待队列完成后继续修改，使远端文件夹与 UID 保持对应。
 
 ## 桌面专属功能
 
-以下功能依赖桌面操作系统或 Tauri 宿主，Web 的可用状态和操作反馈如下。
+| 能力 | Web 行为 |
+| --- | --- |
+| 开机启动 | `get_autostart_enabled` 返回不可用；设置命令返回不支持错误，界面保留原设置 |
+| 隐藏到托盘及关闭窗口偏好 | 用户修改返回不支持错误；共享启动流程的关闭守卫初始化作为兼容调用接收 |
+| 定时发送的原生退出确认 | 查询返回 `false`，确认命令为 NOOP；发送任务由服务端持有 |
+| 托盘菜单文案 | 接受同步调用，作为 NOOP 处理 |
+| 启动 mailto 队列 | `take_pending_mailto_urls` 返回空队列 |
+| 默认邮件客户端设置 | 提示由桌面应用提供 |
+| 原生标题栏与窗口控制 | Web CSS 隐藏共享 TitleBar，窗口由浏览器管理，Tauri window shim 提供兼容返回 |
+| 托盘注意力标记 | 返回 `attention_active: false` |
 
-| 功能 | Tauri 命令或能力 | Web 行为 |
-|---|---|---|
-| 开机启动 | `get_autostart_enabled` | 返回浏览器平台不可用状态 |
-| 设置开机启动 | `set_autostart_enabled` | command 拒绝操作，页面恢复开关状态并提示“更新失败” |
-| 启动后隐藏到托盘、关闭窗口行为 | 上游前端本地偏好及 Tauri window API | 本地 setter 经 shim 命令 `set_start_hidden_to_tray` / `set_web_keep_running_in_background` 返回操作错误，控件保持原状态并提示“更新失败”，同样覆盖状态栏按钮。启动时同步原生关闭守卫的 `set_keep_running_in_background` 在浏览器中执行安全 NOOP |
-| 托盘菜单文案 | `set_tray_menu_labels` | 安全 NOOP |
-| 启动时 mailto 队列 | `take_pending_mailto_urls` | 返回空队列 |
-| 默认邮件客户端设置 | `open_default_mail_settings` | 提示该设置由桌面应用提供 |
-| 原生标题栏主题同步 | `sync_titlebar_theme` | 浏览器使用页面自身样式 |
-| 原生窗口控制与窗口事件 | `getCurrentWindow()` 的 `show` / `hide` / `close` / `minimize` / `toggleMaximize` / `onCloseRequested` / `onFocusChanged` | 窗口控制由浏览器管理；Web CSS 隐藏上游 `TitleBar`，Tauri window shim 执行安全 NOOP |
-| 托盘注意力标记 | `clear_notification_attention` 对应的 tray attention | 返回 `attention_active: false` |
-
-实现位置主要在：
-
-```text
-src-web/frontend/runtime/desktop.ts
-src-web/frontend/runtime/desktop-preferences.ts
-src-web/frontend/tauri/window.ts
-```
+对应实现集中在 `frontend/runtime/desktop.ts`、`desktop-preferences.ts` 和 `frontend/tauri/window.ts`。
 
 ## 浏览器等价实现
 
-以下能力与桌面端目标相同，但 Web 使用浏览器或 HTTP 等价实现。
+### 命令、事件与启动
 
-### Profile storage namespace
+Web command 使用鉴权 HTTP，事件使用鉴权 WebSocket。参数和错误约定见[开发指南](DEVELOPMENT.md#command-与-event-契约)。
 
-Tauri 根据桌面 profile 和 app data 目录生成 namespace。
+只要存在 listener 和有效会话，普通 WebSocket 断线会重连；服务端返回 `4001` 表示会话失效，浏览器回到登录流程。
 
-Web 为单用户服务，shim 在登录前直接返回固定的 `web` namespace，为浏览器本地存储提供稳定作用域，并初始化新 profile 的通知关闭偏好。服务端同名 command 保持鉴权。
+启动页通过公开 HTTP 状态显示初始化和升级进度，邮件业务保持登录保护。启动与健康检查的操作说明见 [README](README.md#从源码运行)。
 
-实现位置：
+### 存储与密钥
 
-```text
-src-web/src/profile.rs
-src-web/frontend/runtime/invoke.ts
-```
+桌面 profile 使用本机应用数据目录；Web shim 使用固定的 `web` namespace，为当前浏览器的界面偏好提供稳定作用域。服务端同名 command 保持鉴权。
 
-### 数据加密密钥
+桌面数据密钥由操作系统 credential store 管理；Web 从 `PEBBLE_ENCRYPTION_KEY` 或数据目录的 `encryption.key` 读取，首次缺少密钥时生成并持久化。加密格式沿用共享实现。
 
-Tauri 通过 `CryptoService::init()` 从操作系统 credential store 读取或创建数据加密密钥。
+### 后台同步与发送
 
-Web 在服务端管理数据加密密钥，先读取 `PEBBLE_ENCRYPTION_KEY`，其次读取数据目录中的 `encryption.key`。
+Web 持久化 realtime preference，服务重启后恢复同步模式；`manual` 由用户触发同步。浏览器关闭后，服务继续承担同步、待发送任务和提醒。
 
-初次启动缺少密钥时，Web 生成密钥并保存到数据目录，再通过 `CryptoService::from_key()` 使用同一套加密格式。
+撤销及定时发送按服务端 UTC 期限执行。重启后，未来任务继续等待，过期或结果待确认的任务按共享规则进入待复核状态，用户在定时发送列表处理。
 
-实现位置：
+### 文件与本地邮件存档
 
-```text
-src-web/src/crypto.rs
-src-web/src/state.rs
-```
+浏览器通过 multipart 上传，服务端在受控目录准备附件和导入文件。下载使用鉴权 HTTP 与 Blob，浏览器决定最终保存位置。
 
-### 命令 transport
+保存全部附件和多个 EML 导出使用 ZIP，shim 返回各项结果。临时下载凭证短期有效，服务重启后重新发起下载。本地邮件存档位于服务端数据目录。
 
-Tauri 使用 IPC。
+### 通知
 
-Web 使用：
+Web 使用 Browser Notification API，需要已打开且获得权限的页面。新 profile 默认关闭通知，用户启用并授权后打开通知 gate；权限失效时同步关闭界面偏好。
 
-```text
-POST /api/v1/command/{name}
-```
+聚焦页面通过应用界面接收新邮件提示，后台页面显示系统通知；点击通知聚焦页面并打开目标。页面关闭期间，服务端继续维护通知决策、摘要和助手动态。
 
-Web transport 只转换顶层 command 参数名。
+服务端通过 `web:notification` 提供浏览器通知内容，共享邮件事件保持桌面 payload。页面创建系统通知后发送鉴权回执，更新对应投递记录。
 
-嵌套 DTO 继续遵循对应 Rust 类型自己的 Serde 规则。
+静默时段和后台提醒使用服务进程时区，容器时区通过 `TZ` 配置。通知文案随共享界面语言同步。
 
-HTTP 401 只表示 Pebble Web 登录会话无效。
+### 助手与模型访问
 
-邮件账户的 IMAP/SMTP/OAuth 认证错误作为 command 业务错误返回，Web 登录会话保持有效。
+模型设置和对话由服务端加密保存，模型请求使用服务主机或容器的网络环境。本地模型地址指向服务所在环境。
 
-Tauri 直接序列化 `PebbleError`，Web 则把同一业务错误映射为 HTTP 状态与 JSON body。
+页面刷新后可查看当前服务实例的运行状态和已保存结果；服务退出时结束进行中的模型请求并保存必要状态。助手提醒通过上述浏览器通知边界投递。
 
-Web 必须保留 `PebbleError` 变体中的原始 `message`，使共享前端的 `extractErrorMessage()` 与桌面端得到相同文本。
+### MCP 连接
 
-实现位置：
+Web 通过服务端私有 Unix socket 提供 MCP，Windows 使用本地命名管道。stdio 桥与服务使用同一运行用户；浏览器负责配对确认与授权管理。远程客户端通过 SSH 等可信通道转发桥接进程 stdio，配置见 [README](README.md#mcp-桥接配置)。
 
-```text
-src-web/frontend/runtime/invoke.ts
-src-web/src/command_router.rs
-```
+配对、授权、限流、邮件工具和 stdio 协议使用共享实现。桥接凭据按客户端与服务端点保存在数据目录 `pebble-mcp/tokens.json` 中，使用共享的私有文件存储，以明文随完整数据卷备份。Unix 目录和文件权限分别为 0700、0600；同一运行用户下的程序共享本地访问边界。
 
-### 事件
+服务持续运行时，已配对客户端按当前授权访问；浏览器在线状态影响配对确认与通知交互。
 
-Tauri 使用 Tauri event bus。
+### OAuth
 
-Web 使用经过鉴权的 WebSocket。
+Web 使用浏览器 popup、HTTP callback、PKCE 和一次性 state。回调有效期为 5 分钟，关闭窗口或超时后返回服务端确定的处理结果；已接受的回调继续完成授权。
 
-浏览器 shim 保持 `listen()` 的事件名和 payload 形态兼容。只要仍有 listener 和有效 Web 登录 token，认证前或认证后的普通传输断线都会重连。服务端返回 4001 鉴权失败时，连接结束并回到登录流程。
+OAuth 客户端注册和回调 URL 使用 Web 部署配置，见 [.env.example](.env.example)。
 
-实现位置：
+### 浏览器交互
 
-```text
-src-web/frontend/runtime/events.ts
-src-web/frontend/tauri/event.ts
-src-web/src/events.rs
-src-web/src/realtime/
-```
+HTTP(S) 链接通过 `window.open()` 并携带 `noopener,noreferrer` 打开，`mailto:` 使用当前页面导航。允许的协议与共享规则一致。
 
-### Realtime preference
+应用快捷键复用共享前端，浏览器保留的快捷键由浏览器处理；界面展开和快捷键偏好保存在当前浏览器 profile 中。
 
-Tauri 在桌面进程存活期间把 realtime preference 应用到当前账户的长驻同步 worker。
+### 版本与诊断日志
 
-Web 将 `realtime`、`balanced`、`battery`、`manual` 偏好加密持久化到服务端，保持与 Tauri 相同的同步间隔语义。
+Web 应用显示版本来自根 `package.json`，Web crate 使用自身技术版本。
 
-服务重启后会先恢复该 preference，再启动对应账户的长驻同步 worker。
-
-`manual` 表示由用户手动触发同步。
-
-实现位置：
-
-```text
-src-web/src/commands/sync_cmd.rs
-src-web/src/sync_runtime.rs
-```
-
-### 系统通知
-
-Tauri 使用操作系统通知。
-
-Web 使用 Browser Notification API。
-
-Web 提供新邮件和 snooze 到期通知。`mail:error` 等普通事件由应用界面处理。
-
-共享的 `mail:new` 和 `mail:unsnoozed` payload 保持与 Tauri 一致。服务端另发 Web-only `web:notification` 事件传递浏览器通知正文和可选点击目标。
-
-新邮件通知保持桌面端的 `Pebble - New Mail` 标题，并允许点击后打开对应邮件。snooze 到期通知保持 `Pebble - Snoozed Message` 标题，作为到期提醒展示。
-
-桌面端进程启动后默认启用通知 gate。新的 Web profile 默认关闭通知，用户主动启用并授予浏览器权限后打开 runtime gate。权限拒绝或后续失效时，Web 会把关闭状态同步回共享 UI 偏好。
-
-`get_notification_status` 在 Web 返回 `platform: "web"` 和 `app_id: null`。测试通知使用浏览器专用成功或权限错误文案。
-
-Browser Notification 通过已打开且已授权的 Pebble Web 页面接收服务端事件。
-
-实现位置：
-
-```text
-src-web/frontend/runtime/notifications.ts
-src-web/src/commands/indexing.rs
-src-web/src/snooze_watcher.rs
-```
-
-### OAuth 浏览器流程
-
-Tauri 使用桌面 OAuth 回调流程。
-
-Web 使用浏览器 popup、HTTP callback、PKCE 和一次性 state。
-
-Web 的 pending state 只接受 5 分钟内到达的 callback。服务端在 callback 到达后保存 `processing / success / error` 流程状态。前端在 5 分钟点或 popup 提前关闭时查询该状态。callback 未到达时 command 超时或取消，已经到达时继续等待 token exchange 和账户写入，并返回服务端最终结果。
-
-popup 关闭或超时判定会原子撤销仍处于 pending 的 state。callback 与撤销通过同一 pending 锁确定流程终态，账户创建以锁内确定的回调状态为准。
-
-共享账户页面对 Gmail 和 Outlook 调用 `complete_oauth_flow`。
-
-Web 的 `add_account` 创建 IMAP 和 POP3 账户并写入相应凭据；Gmail 和 Outlook 账户通过 OAuth 流程创建，使用对应的 token 存储格式。
-
-OAuth token、proxy 更新和 refresh 通过相同的账户级锁串行持久化凭据。
-
-debug/test 构建可设置 `PEBBLE_OAUTH_TEST_BASE_URL`，把 Gmail 和 Outlook 的
-`authorize`、`token`、`userinfo` 请求指向独立可控测试服务。release 构建固定使用 Google 与 Microsoft 官方端点。
-
-实现位置：
-
-```text
-src-web/src/oauth.rs
-src-web/frontend/runtime/oauth.ts
-```
-
-### 文件下载
-
-Tauri 返回实际保存路径。Web 使用鉴权 HTTP 下载和 Blob 保存，以 `save_to` 的 basename 作为 `anchor.download` 建议文件名，供共享 UI 表示下载完成。目录选择、重名处理和最终磁盘位置由浏览器管理。
-
-`attachment:download-progress` 通过浏览器本地事件保持相同 payload。Web 下载端点将源文件限定在 Pebble 附件目录内。
-
-实现位置：
-
-```text
-src-web/src/commands/attachments.rs
-src-web/frontend/runtime/attachments.ts
-```
-
-### Compose 附件上传
-
-Tauri 可以读取本地文件路径或字节。
-
-Web 使用 `multipart/form-data` 上传到服务端暂存区，再进入与桌面端等价的 durable attachment/send 流程。
-
-实现位置：
-
-```text
-src-web/src/commands/attachments.rs
-src-web/frontend/runtime/attachments.ts
-```
-
-### 背景图片导入
-
-Tauri 可以直接接收本地二进制参数。
-
-Web 使用 multipart 上传图片。
-
-背景图片写入和删除要求 Web 登录。图片读取端点供共享前端通过 CSS URL 访问，采用公开读取、随机文件名和目录限制的边界，仅提供背景目录中的 `background-{id}.{ext}` 文件。
-
-实现位置：
-
-```text
-src-web/src/commands/appearance.rs
-src-web/frontend/runtime/attachments.ts
-```
-
-### 外部链接
-
-Tauri 使用系统 opener。
-
-Web 对 HTTP(S) 使用带 `noopener,noreferrer` 的 `window.open()`，对 `mailto:` 使用当前页面导航。
-
-两端都只允许：
-
-```text
-http
-https
-mailto
-```
-
-Web 使用 `noopener,noreferrer` 打开外部页面，仅将同步 JavaScript 异常作为 command 错误返回。`window.open()` 成功打开新上下文时也可能返回 `null`，其返回值按浏览器语义处理。
-
-### 应用版本
-
-桌面端版本来自上游应用版本。
-
-Web 构建时从根 `package.json` 读取应用显示版本；`src-web` crate 使用自身的技术版本。
-
-实现位置：
-
-```text
-src-web/build.rs
-```
-
-### 诊断日志
-
-Tauri 的 `read_app_log` 读取桌面进程写入的 `pebble.log`。
-
-Web 使用同一命令读取服务进程写入的数据目录 `logs/pebble-web.log`。
-
-两端保持相同的日志尾部读取、大小上限、缺失文件和返回结构语义。
-
-实现位置：
-
-```text
-src-web/src/main.rs
-src-web/src/config.rs
-src-web/src/commands/diagnostics.rs
-```
+`read_app_log` 读取服务端数据目录 `logs/` 中的服务日志，返回脱敏的尾部内容。日志轮转由服务进程管理。
 
 ## 已确认的对齐缺口
 
-当前已确认的对齐缺口：无。
+当前无已登记的 Web 对齐缺口。同步与验证流程见[开发指南](DEVELOPMENT.md#上游同步)，条目按实际实现状态维护。
 
-每次上游同步按[开发指南](DEVELOPMENT.md#上游同步)核对接口和业务语义，缺口条目随实现状态更新。
-
-## 产品范围
-
-对齐目标为单用户邮件工作流。多用户、用户管理页、Web Push、Web 专属安全审计页和部署管理页在产品范围之外。
-
-移动端布局和可选 PWA 属于 Web 专属工作，实现顺序和边界见[开发指南](DEVELOPMENT.md#后续移动端与-pwa-边界)。
-
-Docker、Compose、健康检查、备份和升级说明属于部署工程，配置与验收方法见[开发指南](DEVELOPMENT.md#部署与升级维护)。
+产品范围和移动端/PWA 边界统一维护在[开发指南](DEVELOPMENT.md#维护目标与范围)。

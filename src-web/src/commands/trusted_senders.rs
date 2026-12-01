@@ -15,6 +15,11 @@ pub async fn trust_sender(state: AppStateRef, args: Value) -> Result<Value, ApiE
     }
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid trust_sender args: {e}")))?;
+    if args.email.trim().is_empty() || !args.email.contains('@') {
+        return Err(ApiError::from(pebble_core::PebbleError::Validation(
+            "This message has no sender address to trust".into(),
+        )));
+    }
     let sender = TrustedSender {
         account_id: args.account_id,
         email: args.email,

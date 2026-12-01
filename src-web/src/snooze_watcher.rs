@@ -10,22 +10,31 @@ use crate::events;
 
 /// Run the Web snooze watcher on the same cadence and housekeeping schedule
 /// as the desktop watcher. WebSocket delivery replaces the desktop OS event.
-pub async fn run_snooze_watcher(store: Arc<Store>, ws_broadcast: broadcast::Sender<String>) {
+pub(crate) async fn run_snooze_watcher(
+    store: Arc<Store>,
+    ws_broadcast: broadcast::Sender<String>,
+    shutdown: tokio_util::sync::CancellationToken,
+    notification_labels: crate::commands::notifications::NotificationState,
+) {
     const INTERVAL: Duration = Duration::from_secs(30);
     const PURGE_INTERVAL: Duration = Duration::from_secs(3600);
     const TOMBSTONE_MAX_AGE_SECS: i64 = 30 * 24 * 3600;
-    const VACUUM_INTERVAL: Duration = Duration::from_secs(7 * 24 * 3600);
+    const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
     let mut ticker = tokio::time::interval(INTERVAL);
     // Tokio intervals fire once immediately. Consume that tick so the first
     // due-snooze pass matches the desktop watcher after one 30-second delay.
     ticker.tick().await;
     let mut last_purge = Instant::now();
-    let mut last_vacuum = Instant::now();
+    let mut last_maintenance = Instant::now();
 
     loop {
-        ticker.tick().await;
-        process_due_snoozes(store.clone(), ws_broadcast.clone()).await;
+        tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => return,
+            _ = ticker.tick() => {}
+        }
+        process_due_snoozes(store.clone(), ws_broadcast.clone(), &notification_labels).await;
 
         if last_purge.elapsed() >= PURGE_INTERVAL {
             let purge_store = store.clone();
@@ -42,20 +51,25 @@ pub async fn run_snooze_watcher(store: Arc<Store>, ws_broadcast: broadcast::Send
             last_purge = Instant::now();
         }
 
-        if last_vacuum.elapsed() >= VACUUM_INTERVAL {
-            let vacuum_store = store.clone();
-            match tokio::task::spawn_blocking(move || vacuum_store.vacuum()).await {
-                Ok(Ok(())) => info!("Database VACUUM completed"),
-                Ok(Err(error)) => warn!("Database VACUUM failed: {error}"),
-                Err(error) => warn!("Database VACUUM task error: {error}"),
+        if last_maintenance.elapsed() >= MAINTENANCE_INTERVAL {
+            let maintenance_store = store.clone();
+            match tokio::task::spawn_blocking(move || maintenance_store.run_maintenance()).await {
+                Ok(Ok(pebble_store::MaintenanceReport::Nothing)) => {}
+                Ok(Ok(report)) => info!("Database maintenance: {report:?}"),
+                Ok(Err(error)) => warn!("Database maintenance failed: {error}"),
+                Err(error) => warn!("Database maintenance task error: {error}"),
             }
-            last_vacuum = Instant::now();
+            last_maintenance = Instant::now();
         }
     }
 }
 
 /// Expire due snoozes and broadcast the shared `mail:unsnoozed` event.
-pub async fn process_due_snoozes(store: Arc<Store>, ws_broadcast: broadcast::Sender<String>) {
+pub(crate) async fn process_due_snoozes(
+    store: Arc<Store>,
+    ws_broadcast: broadcast::Sender<String>,
+    notification_labels: &crate::commands::notifications::NotificationState,
+) {
     let query_store = store.clone();
     let due = match tokio::task::spawn_blocking(move || {
         query_store.get_due_snoozed(pebble_core::now_timestamp())
@@ -103,9 +117,11 @@ pub async fn process_due_snoozes(store: Arc<Store>, ws_broadcast: broadcast::Sen
                 );
                 crate::browser_notifications::emit_browser_notification(
                     &ws_broadcast,
-                    "Pebble - Snoozed Message",
+                    &notification_labels.labels().snoozed_title,
                     &notification_body,
                     None,
+                    None,
+                    crate::browser_notifications::NotificationKind::Snoozed,
                     None,
                 );
             }

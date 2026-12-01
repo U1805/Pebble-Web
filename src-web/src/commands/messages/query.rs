@@ -1,3 +1,4 @@
+use pebble_store::messages::MessageCursor;
 use serde_json::Value;
 
 use crate::blocking::run_blocking;
@@ -12,15 +13,24 @@ pub async fn list_messages(state: AppStateRef, args: Value) -> Result<Value, Api
         folder_ids: Option<Vec<String>>,
         limit: u32,
         offset: u32,
+        before: Option<MessageCursor>,
+        unread_only: Option<bool>,
     }
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid list_messages args: {e}")))?;
     let store = state.store.clone();
-    let messages = run_blocking(move || match args.folder_ids {
-        Some(ids) if !ids.is_empty() => {
-            store.list_messages_by_folders(&ids, args.limit, args.offset)
-        }
-        _ => store.list_messages_by_folder(&args.folder_id, args.limit, args.offset),
+    let messages = run_blocking(move || {
+        let folders = match args.folder_ids {
+            Some(ids) if !ids.is_empty() => ids,
+            _ => vec![args.folder_id],
+        };
+        store.list_messages_page_filtered(
+            &folders,
+            args.before.as_ref(),
+            args.limit,
+            args.offset,
+            args.unread_only.unwrap_or(false),
+        )
     })
     .await?;
     serde_json::to_value(messages).map_err(ApiError::from_serialize)

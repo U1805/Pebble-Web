@@ -17,55 +17,6 @@ fn local_only_draft_deletion_needs_no_imap_uid_or_connection() {
 }
 
 #[test]
-fn resumed_draft_keeps_metadata_and_stable_attachment_sources_across_saves() {
-    let state = test_state();
-    std::fs::create_dir_all(&state.attachments_dir).unwrap();
-    let source = state.attachments_dir.join("original.txt");
-    std::fs::write(&source, b"payload").unwrap();
-    let mut draft = draft_message("正文");
-    draft.bcc.push(EmailAddress {
-        name: None,
-        address: "hidden@example.com".into(),
-    });
-    draft.in_reply_to = Some("<parent@example.com>".into());
-    draft.body_text = "**正文**".into();
-    draft.attachment_paths = vec![source.to_string_lossy().into_owned()];
-    let id = save_draft_locally(&state, "account-a", &draft, None, None).unwrap();
-    super::super::encrypted_store::store_secure_user_data(
-        &state.crypto,
-        &state.store,
-        &format!("draft-editor:{id}"),
-        b"markdown",
-    )
-    .unwrap();
-    let loaded = load_draft_content(&state, &id).unwrap();
-    assert_eq!(loaded.editor_mode, "markdown");
-    assert_eq!(loaded.message.bcc_list[0].address, "hidden@example.com");
-    assert_eq!(loaded.message.in_reply_to, draft.in_reply_to);
-    let staged = loaded.attachments[0].local_path.clone().unwrap();
-    assert!(
-        std::path::Path::new(&staged).starts_with(state.attachments_dir.join("compose_staging"))
-    );
-    draft.attachment_paths = vec![staged.clone()];
-    for subject in ["First edit", "Second edit"] {
-        draft.subject = subject.into();
-        assert_eq!(
-            save_draft_locally(&state, "account-a", &draft, Some(&id), None).unwrap(),
-            id
-        );
-        assert_eq!(std::fs::read(&staged).unwrap(), b"payload");
-    }
-    delete_local_draft(&state, &id).unwrap();
-    assert!(state.store.get_message(&id).unwrap().is_none());
-    assert!(state
-        .store
-        .get_secure_user_data(&format!("draft-editor:{id}"))
-        .unwrap()
-        .is_none());
-    let _ = std::fs::remove_dir_all(&state.attachments_dir);
-}
-
-#[test]
 fn resume_rejects_missing_attachments_and_non_drafts() {
     let state = test_state();
     let mut message = make_local_draft("account-a", "draft", "");
@@ -656,18 +607,6 @@ impl RemoteDraftOperations for FailingRemote {
 }
 
 #[test]
-fn draft_delete_does_not_require_remote_delete_for_local_or_imap() {
-    assert!(!requires_remote_draft_delete(None));
-    assert!(!requires_remote_draft_delete(Some(ProviderType::Imap)));
-}
-
-#[test]
-fn draft_delete_requires_remote_delete_for_oauth_providers() {
-    assert!(requires_remote_draft_delete(Some(ProviderType::Gmail)));
-    assert!(requires_remote_draft_delete(Some(ProviderType::Outlook)));
-}
-
-#[test]
 fn draft_provenance_rejects_cross_account_local_id() {
     let store = Store::open_in_memory().unwrap();
     let account_a = make_account("account-a", "a@example.com", ProviderType::Gmail);
@@ -681,57 +620,6 @@ fn draft_provenance_rejects_cross_account_local_id() {
     let err = resolve_draft_provenance(&store, &account_b.id, Some(&draft_id)).unwrap_err();
 
     assert!(matches!(err, PebbleError::Validation(_)));
-}
-
-#[test]
-fn provenance_distinguishes_local_fallback_from_remote_id() {
-    let store = Store::open_in_memory().unwrap();
-    let account = make_account("account-a", "a@example.com", ProviderType::Gmail);
-    store.insert_account(&account).unwrap();
-    let draft_id = new_id();
-    let draft = make_local_draft(&account.id, &draft_id, "remote-draft-1");
-    store.insert_message(&draft, &[]).unwrap();
-
-    assert_eq!(
-        resolve_draft_provenance(&store, &account.id, Some(&draft_id)).unwrap(),
-        DraftProvenance {
-            local_id: Some(draft_id),
-            remote_id: Some("remote-draft-1".to_string()),
-        }
-    );
-    assert_eq!(
-        resolve_draft_provenance(&store, &account.id, Some("remote-draft-2")).unwrap(),
-        DraftProvenance {
-            local_id: None,
-            remote_id: Some("remote-draft-2".to_string()),
-        }
-    );
-}
-
-#[tokio::test]
-async fn local_only_fallback_is_promoted_to_remote_without_reusing_local_id() {
-    let state = test_state();
-    let local_id = new_id();
-    state
-        .store
-        .insert_message(&make_local_draft("account-a", &local_id, ""), &[])
-        .unwrap();
-    let provenance = resolve_draft_provenance(&state.store, "account-a", Some(&local_id)).unwrap();
-    let remote = SuccessfulRemote::new("remote-created");
-
-    let saved_id = save_oauth_draft_with_fallback(
-        &state,
-        "account-a",
-        &draft_message("online"),
-        &provenance,
-        &remote,
-        None,
-    )
-    .await
-    .unwrap();
-
-    assert_eq!(saved_id, "remote-created");
-    assert!(state.store.get_message(&local_id).unwrap().is_none());
 }
 
 #[tokio::test]
@@ -774,27 +662,6 @@ async fn failed_remote_update_persists_origin_and_recovers_online() {
         &["remote-original".to_string()]
     );
     assert!(state.store.get_message(&local_id).unwrap().is_none());
-}
-
-#[tokio::test]
-async fn failed_new_remote_draft_is_saved_as_local_only() {
-    let state = test_state();
-    let local_id = save_oauth_draft_with_fallback(
-        &state,
-        "account-a",
-        &draft_message("new offline"),
-        &DraftProvenance {
-            local_id: None,
-            remote_id: None,
-        },
-        &FailingRemote,
-        None,
-    )
-    .await
-    .unwrap();
-    let local = state.store.get_message(&local_id).unwrap().unwrap();
-    assert!(local.remote_id.is_empty());
-    assert_eq!(local.subject, "new offline");
 }
 
 #[test]

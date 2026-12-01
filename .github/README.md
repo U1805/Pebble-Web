@@ -44,16 +44,18 @@ This project takes a different maintenance approach:
 
 ## Current Capabilities
 
-The current Web adaptation covers the primary personal email workflows, including:
+The Web adaptation covers the main personal email workflows:
 
 - IMAP, POP3, Gmail OAuth, and Outlook OAuth accounts.
-- Mail synchronization, folders, threads, search, and message state management.
-- Sending through SMTP or OAuth, plus reply, reply all, forwarding, and drafts.
-- Browser-based attachment uploads and downloads.
+- Mail synchronization, folder management, threads, search, and bulk actions.
+- SMTP/OAuth sending, replies and forwarding, drafts, Undo Send, and scheduled sending.
+- Browser attachment uploads, downloads and previews, plus local EML/mbox mail archives.
 - Contacts, labels, trusted senders, and rules.
-- Snooze, Kanban, and translation.
+- Snooze, Kanban, translation, and customizable shortcuts.
+- Assistant conversations, mail follow-ups, reminders, and daily briefings.
 - Local backups, WebDAV, and diagnostic logs.
-- Browser notifications and real-time WebSocket events.
+- Browser notifications, smart notification settings, and real-time events.
+- MCP client pairing, account permissions, and mail tools.
 
 The system tray, launch at startup, native window controls, and default email client settings are desktop features. Web reports their availability and operation results according to browser capabilities.
 

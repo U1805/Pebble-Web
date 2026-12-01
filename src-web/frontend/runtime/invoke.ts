@@ -1,4 +1,6 @@
+import type { NotificationLabels } from "@/lib/generated/ipc";
 import type { InvokeArgs } from "./args";
+import { getWebStartupStatus } from "./startup";
 import { downloadAttachmentWeb, stageComposeAttachmentWeb } from "./attachments";
 import { importBackgroundImageWeb } from "./appearance";
 import { postCommand } from "./http";
@@ -10,8 +12,10 @@ import {
   requestWebNotificationPermission,
   setWebNotificationsEnabled,
   showWebTestNotification,
+  setWebTestNotificationLabels,
 } from "./notifications";
 import { completeOAuthFlowWeb } from "./oauth";
+import { chooseArchiveFilesWeb, exportArchiveWeb, saveAllAttachmentsWeb, saveArchiveAttachmentWeb } from "./files";
 
 export type { InvokeArgs } from "./args";
 
@@ -53,6 +57,16 @@ export async function invokeWeb<T>(command: string, args?: InvokeArgs): Promise<
   if (isDesktopOnlyCommand(command)) return invokeDesktopOnlyCommand(command, args) as T;
 
   switch (command) {
+    case "get_startup_status":
+      return getWebStartupStatus() as Promise<T>;
+    case "mail_archive_choose_files":
+      return chooseArchiveFilesWeb() as T;
+    case "mail_archive_export":
+      return exportArchiveWeb(args) as T;
+    case "mail_archive_save_attachment":
+      return saveArchiveAttachmentWeb(args) as T;
+    case "save_all_attachments":
+      return saveAllAttachmentsWeb(args) as T;
     case "get_profile_storage_namespace": {
       // Bootstrap runs before the login screen. This single-user browser
       // namespace is stable and must not depend on an authenticated request.
@@ -120,6 +134,10 @@ export async function invokeWeb<T>(command: string, args?: InvokeArgs): Promise<
       setWebNotificationsEnabled(true);
       return undefined as T;
     }
+    case "set_notification_labels":
+      await postCommand<void>(command, args);
+      setWebTestNotificationLabels(args!.labels as NotificationLabels);
+      return undefined as T;
     case "show_test_notification":
       if (!getWebNotificationsEnabled()) {
         throw new Error("Browser notifications are disabled");
@@ -128,7 +146,7 @@ export async function invokeWeb<T>(command: string, args?: InvokeArgs): Promise<
         disableWebNotifications();
         throw new Error("Browser notification permission is not granted");
       }
-      await showWebTestNotification("Pebble - Test Notification", "Browser notifications are working.");
+      await showWebTestNotification();
       return undefined as T;
     case "clear_notification_attention":
       return undefined as T;

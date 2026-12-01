@@ -78,7 +78,11 @@ pub async fn list_folders(state: AppStateRef, args: Value) -> Result<Value, ApiE
                 is_system: true,
                 sort_order: 3,
             };
-            let _ = store.insert_folder(&archive);
+            if let Err(error) = store.insert_folder(&archive) {
+                tracing::warn!(
+                    "Failed to seed local archive folder for account {account_id}: {error}"
+                );
+            }
             let folders = store.list_folders(&account_id)?;
             return Ok(filter_display_folders(provider.as_ref(), folders));
         }

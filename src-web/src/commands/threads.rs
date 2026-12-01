@@ -13,15 +13,22 @@ pub async fn list_threads(state: AppStateRef, args: Value) -> Result<Value, ApiE
         folder_ids: Option<Vec<String>>,
         limit: u32,
         offset: u32,
+        unread_only: Option<bool>,
     }
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid list_threads args: {e}")))?;
     let store = state.store.clone();
-    let threads = run_blocking(move || match args.folder_ids {
-        Some(ids) if !ids.is_empty() => {
-            store.list_threads_by_folders(&ids, args.limit, args.offset)
-        }
-        _ => store.list_threads_by_folder(&args.folder_id, args.limit, args.offset),
+    let threads = run_blocking(move || {
+        let folders = match args.folder_ids {
+            Some(ids) if !ids.is_empty() => ids,
+            _ => vec![args.folder_id],
+        };
+        store.list_threads_by_folders_filtered(
+            &folders,
+            args.limit,
+            args.offset,
+            args.unread_only.unwrap_or(false),
+        )
     })
     .await?;
     serde_json::to_value(threads).map_err(ApiError::from_serialize)
@@ -32,10 +39,14 @@ pub async fn list_thread_messages(state: AppStateRef, args: Value) -> Result<Val
     #[derive(serde::Deserialize)]
     struct Args {
         thread_id: String,
+        account_id: Option<String>,
     }
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid list_thread_messages args: {e}")))?;
     let store = state.store.clone();
-    let messages = run_blocking(move || store.list_messages_by_thread(&args.thread_id)).await?;
+    let messages = run_blocking(move || {
+        store.list_messages_by_thread(args.account_id.as_deref(), &args.thread_id)
+    })
+    .await?;
     serde_json::to_value(messages).map_err(ApiError::from_serialize)
 }

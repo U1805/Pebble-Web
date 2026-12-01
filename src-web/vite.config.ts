@@ -2,6 +2,9 @@ import path from "path";
 import { defineConfig, mergeConfig, type Plugin } from "vite";
 import baseConfig from "../vite.config";
 import { sidebarEmptyAccountsPatch } from "./patch/sidebar_empty_accounts";
+import { threadReadStarredCachePatch } from "./patch/thread_read_starred_cache";
+import { notificationOpenSelectionPatch } from "./patch/notification_open_selection";
+import { configDefaults } from "vitest/config";
 
 const webPlatformDir = path.join(__dirname, "frontend");
 const webFavicon =
@@ -29,7 +32,13 @@ const webEntryPlugin: Plugin = {
 
 export default defineConfig(
   mergeConfig(baseConfig, {
-    plugins: [webEntryPlugin, sidebarEmptyAccountsPatch()],
+    plugins: [
+      webEntryPlugin,
+      sidebarEmptyAccountsPatch(),
+      threadReadStarredCachePatch(),
+      notificationOpenSelectionPatch(),
+    ],
+    test: { include: [...configDefaults.include, "src-web/**/*.web-test.tsx"] },
     resolve: {
       alias: [
         {

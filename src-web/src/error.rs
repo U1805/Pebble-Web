@@ -7,31 +7,8 @@ use axum::{
 use pebble_core::PebbleError;
 use serde_json::json;
 
-/// 命令业务错误：code = 稳定机器码，message = 人读说明。
-///
-/// 业务层错误统一走 HTTP 400 + 结构化 body，与传输层错误分离，
-/// 保证前端调用层可稳定解析（计划书 §52 错误结构稳定要求）。
+/// HTTP 状态与结构化错误响应，保留业务错误的原始消息。
 #[derive(Debug)]
-pub struct CommandError {
-    pub code: &'static str,
-    pub message: String,
-}
-
-impl CommandError {
-    /// 阶段四命令迁移启用。
-    #[allow(dead_code)]
-    pub fn invalid(message: impl Into<String>) -> Self {
-        Self {
-            code: "INVALID_ARGUMENT",
-            message: message.into(),
-        }
-    }
-}
-
-/// 传输层错误：未认证 / 无权限 / 未知命令 / 服务器内部错误。
-/// Unauthorized/Internal 由阶段四鉴权与命令错误映射启用。
-#[derive(Debug)]
-#[allow(dead_code)]
 pub enum ApiError {
     Unauthorized(String),
     BadRequest(String),
@@ -54,20 +31,24 @@ impl ApiError {
             | PebbleError::Auth(msg)
             | PebbleError::OAuth(msg)
             | PebbleError::UnsupportedProvider(msg) => ApiError::BadRequest(msg),
-            PebbleError::Network(msg)
-            | PebbleError::Storage(msg)
-            | PebbleError::Sync(msg)
-            | PebbleError::SyncCursorExpired(msg)
-            | PebbleError::Rule(msg)
-            | PebbleError::Translate(msg)
-            | PebbleError::Privacy(msg)
-            | PebbleError::Internal(msg)
-            | PebbleError::TokenExpired(msg)
-            | PebbleError::TokenRefreshFailed(msg) => {
-                tracing::error!(message = %msg, "core error");
-                ApiError::Internal(msg)
-            }
+            PebbleError::Network(msg) => Self::core_failure("Network", msg),
+            PebbleError::Storage(msg) => Self::core_failure("Storage", msg),
+            PebbleError::Sync(msg) => Self::core_failure("Sync", msg),
+            PebbleError::SyncCursorExpired(msg) => Self::core_failure("SyncCursorExpired", msg),
+            PebbleError::Rule(msg) => Self::core_failure("Rule", msg),
+            PebbleError::Translate(msg) => Self::core_failure("Translate", msg),
+            PebbleError::Privacy(msg) => Self::core_failure("Privacy", msg),
+            PebbleError::Internal(msg) => Self::core_failure("Internal", msg),
+            PebbleError::TokenExpired(msg) => Self::core_failure("TokenExpired", msg),
+            PebbleError::TokenRefreshFailed(msg) => Self::core_failure("TokenRefreshFailed", msg),
         }
+    }
+
+    fn core_failure(kind: &str, message: String) -> Self {
+        // Provider errors may contain response bodies or credentials. Keep
+        // their original text in the command response and log only the kind.
+        tracing::error!(kind, "core error");
+        Self::Internal(message)
     }
 
     /// 存储层错误便捷映射。
@@ -78,18 +59,6 @@ impl ApiError {
     /// JSON 序列化错误。
     pub fn from_serialize(err: serde_json::Error) -> Self {
         ApiError::Internal(format!("serialization failed: {err}"))
-    }
-
-    /// 旧版本接口（对外保持兼容），等价于 from_pebble 内部错误路径。
-    #[allow(dead_code)]
-    pub fn from_core(err: PebbleError) -> Self {
-        Self::from_pebble(err)
-    }
-}
-
-impl From<CommandError> for ApiError {
-    fn from(e: CommandError) -> Self {
-        ApiError::BadRequest(format!("{}: {}", e.code, e.message))
     }
 }
 
@@ -127,5 +96,52 @@ impl IntoResponse for ApiError {
             Json(json!({ "error": { "code": code, "message": message } })),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct LogWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn core_error_keeps_response_details_out_of_logs() {
+        let message = "LLM error: private mail body; Bearer synthetic-key";
+        let logs = LogWriter::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let error = tracing::subscriber::with_default(subscriber, || {
+            ApiError::from_pebble(PebbleError::Translate(message.into()))
+        });
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("Translate"));
+        assert!(!logged.contains("private mail body"));
+        assert!(!logged.contains("synthetic-key"));
+
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let bytes = axum::body::to_bytes(response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"]["message"], message);
     }
 }

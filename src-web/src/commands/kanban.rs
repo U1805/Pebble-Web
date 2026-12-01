@@ -114,7 +114,7 @@ pub async fn list_kanban_cards(state: AppStateRef, args: Value) -> Result<Value,
     let args: Args = serde_json::from_value(args)
         .map_err(|e| ApiError::BadRequest(format!("invalid list_kanban_cards args: {e}")))?;
     let store = state.store.clone();
-    let cards = run_blocking(move || store.list_kanban_cards(args.column.as_ref())).await?;
+    let cards = run_blocking(move || store.list_visible_kanban_cards(args.column.as_ref())).await?;
     serde_json::to_value(cards).map_err(ApiError::from_serialize)
 }
 

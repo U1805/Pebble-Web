@@ -12,6 +12,11 @@ pub fn load_or_create_crypto(data_dir: &Path) -> Result<CryptoService, String> {
     if let Some(key) = load_dek_from_env()? {
         return Ok(CryptoService::from_key(key));
     }
+    load_or_create_file_crypto(data_dir)
+}
+
+/// Private file-backed key storage, independent of service environment overrides.
+pub(crate) fn load_or_create_file_crypto(data_dir: &Path) -> Result<CryptoService, String> {
     if let Some(key) = load_dek_from_file(&data_dir.join("encryption.key"))? {
         return Ok(CryptoService::from_key(key));
     }

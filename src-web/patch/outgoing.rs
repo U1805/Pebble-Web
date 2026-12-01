@@ -3,9 +3,9 @@ use pebble_mail::thread::compute_thread_id;
 use pebble_store::Store;
 use std::collections::HashSet;
 
-/// Assign a thread before an outgoing placeholder is stored. Upstream leaves
-/// local Sent messages with a NULL thread_id, which hides the entire Sent
-/// folder in conversation view and prevents replies joining their parent.
+/// Assign outgoing replies to their parent conversation using shared threading.
+/// Threadless rows remain visible as independent conversations; assigning the
+/// thread here preserves reply grouping before the provider syncs its copy.
 pub(crate) fn assign_thread_id(store: &Store, message: &mut Message) -> Result<(), PebbleError> {
     let mut reference_ids = HashSet::new();
     for header in [&message.in_reply_to, &message.references_header]

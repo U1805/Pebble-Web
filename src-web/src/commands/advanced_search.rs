@@ -39,8 +39,9 @@ pub async fn advanced_search(state: AppStateRef, args: Value) -> Result<Value, A
     let query = args.query;
     let limit = args.limit.unwrap_or(50);
     let search = state.search.clone();
+    let store = state.store.clone();
     let hits = run_blocking(move || {
-        search.advanced_search(AdvancedSearchParams {
+        let hits = search.advanced_search(AdvancedSearchParams {
             text: query.text.as_deref(),
             from: query.from.as_deref(),
             to: query.to.as_deref(),
@@ -49,8 +50,10 @@ pub async fn advanced_search(state: AppStateRef, args: Value) -> Result<Value, A
             date_to: query.date_to,
             has_attachment: query.has_attachment,
             folder_id: query.folder_id.as_deref(),
+            account_ids: &[],
             limit,
-        })
+        })?;
+        super::search::attach_account_ids(&store, hits)
     })
     .await?;
     serde_json::to_value(hits).map_err(ApiError::from_serialize)

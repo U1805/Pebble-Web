@@ -26,7 +26,7 @@ RUN cargo build --locked --release -p pebble-web
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl libdbus-1-3 libssl3 \
+    && DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends ca-certificates curl libdbus-1-3 libssl3 tzdata \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --system --gid 10001 pebble \
     && useradd --system --uid 10001 --gid pebble --home-dir /app pebble \

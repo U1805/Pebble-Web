@@ -1,17 +1,7 @@
 /**
- * Web 事件兼容层。
- *
- * 统一事件名表 + `listen(event, handler, options?)`：
- * - 命名与签名对齐 Tauri `@tauri-apps/api/event` 的 `listen`，
- *   使上游业务组件的事件监听调用点（含卸载逻辑）保持零改动，
- *   仅 import 来源指向本平台层（计划书 §44 优先兼容上游事件）。
- * - Web 构建通过 Vite alias 将 `@tauri-apps/api/event` 指向本文件。
- * - 事件 transport 走 WebSocket（单例连接 /api/v1/ws，首消息裸 token 鉴权，
- *   服务器广播中的 `payload` 原样桥接为 Tauri 同构事件；
- *   envelope 的 Web transport 元数据不并入 payload。
- *   options.target 在 Web 端无对应语义，忽略）。
- *
- * 事件名与桌面端 Tauri event 名完全一致（统一事件名称表）。
+ * Browser transport for Tauri-style `listen()` calls.
+ * The Web event shim delegates subscriptions here. Authenticated WebSocket
+ * messages preserve business payloads; browser-local events use the same interface.
  */
 export type UnlistenFn = () => void;
 import { expireWebSession, getWebToken } from "./session";
@@ -20,16 +10,7 @@ import {
   WEB_NOTIFICATION_OPEN_EVENT,
 } from "./local-events";
 
-/**
- * 事件名登记表（阶段 6.6 起定位调整为「登记/动态订阅用」）。
- *
- * 业务组件监听事件时**直接使用与桌面端一致的字符串事件名**（如
- * `listen("mail:error", cb)`），与上游 Tauri 写法一字不差，便于上游同步
- * 时调用点零改动。本表仅用于：集中可见 Web 端全部事件、单测断言事件名
- * 与后端广播 type、以及需要动态/通配订阅的少数场景。
- *
- * 事件名与桌面端 Tauri event 名、后端 ws 广播 type 完全一致。
- */
+/** Event names used by this runtime, including browser-local bridges. */
 export const EVENTS = {
   syncProgress: "mail:sync-progress",
   syncComplete: "mail:sync-complete",
@@ -43,7 +24,6 @@ export const EVENTS = {
   downloadProgress: "attachment:download-progress",
   openMailto: "app:open-mailto",
 } as const;
-export type EventName = (typeof EVENTS)[keyof typeof EVENTS];
 
 /** 与 @tauri-apps/api/event 的 Event<T> 结构同构。 */
 export interface TauriEvent<T> {
@@ -77,6 +57,23 @@ export function buildEventFromWsMessage(msg: {
 // ---------------------------------------------------------------------------
 
 let ws: WebSocket | null = null;
+let wsAuthenticated = false;
+let notificationState = { enabled: false, focused: false };
+
+/** Browser equivalents of the native notification gate and main-window focus. */
+export function reportWebNotificationState(enabled: boolean): void {
+  notificationState = {
+    enabled: enabled && typeof Notification !== "undefined" && Notification.permission === "granted",
+    focused: document.visibilityState === "visible" && document.hasFocus(),
+  };
+  sendNotificationState();
+}
+
+function sendNotificationState(): void {
+  if (wsAuthenticated && ws?.readyState === WebSocket.OPEN) {
+    ws.send(JSON.stringify({ type: "web:notification-state", payload: notificationState }));
+  }
+}
 let wsSeq = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 const wsHandlers = new Map<string, Set<(event: TauriEvent<unknown>) => void>>();
@@ -101,6 +98,7 @@ function connectWebSocket(): void {
 
   const socket = new WebSocket(url);
   ws = socket;
+  wsAuthenticated = false;
   let authenticated = false;
   let authRejected = false;
 
@@ -119,6 +117,10 @@ function connectWebSocket(): void {
     if (!authenticated) {
       if (msg.type === "authenticated") {
         authenticated = true;
+        if (ws === socket) {
+          wsAuthenticated = true;
+          sendNotificationState();
+        }
       } else if (msg.type === "error") {
         // 认证失败是会话错误，不属于可重试的 WebSocket 传输故障。
         authRejected = true;
@@ -138,6 +140,7 @@ function connectWebSocket(): void {
     const isCurrentSocket = ws === socket;
     if (isCurrentSocket) {
       ws = null;
+      wsAuthenticated = false;
     }
     if (authRejected || closeEvent.code === 4001) {
       expireWebSession();

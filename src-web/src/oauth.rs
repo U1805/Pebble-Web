@@ -15,56 +15,18 @@ use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge, RedirectUrl,
     Scope, TokenResponse, TokenUrl,
 };
-use pebble_core::{
-    new_id, now_timestamp, Account, HttpProxyConfig, OAuthTokens, PebbleError, ProviderType,
-};
+use pebble_core::{now_timestamp, Account, HttpProxyConfig, OAuthTokens};
 use pebble_oauth::{build_http_client, OAuthConfig, OAuthNetworkConfig, PkceState, TokenPair};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use url::Url;
 
-use crate::account_colors::default_account_color;
-use crate::blocking::run_blocking;
 use crate::commands::network;
+use crate::commands::oauth::{fetch_mailbox_identity, persist_oauth_account, ResolvedOAuthAuth};
 use crate::error::ApiError;
 use crate::state::AppStateRef;
 
 const PENDING_OAUTH_TTL_SECS: i64 = 5 * 60;
 const OAUTH_TERMINAL_STATUS_RETENTION_SECS: i64 = 10 * 60;
-const CALLBACK_PATH: &str = "/api/v1/oauth/callback";
-
-#[cfg(debug_assertions)]
-fn oauth_test_base_url() -> Option<String> {
-    std::env::var("PEBBLE_OAUTH_TEST_BASE_URL")
-        .ok()
-        .map(|value| value.trim_end_matches('/').to_string())
-        .filter(|value| !value.is_empty())
-}
-
-#[cfg(not(debug_assertions))]
-fn oauth_test_base_url() -> Option<String> {
-    None
-}
-
-fn oauth_provider_url(provider: &str, endpoint: &str, production_url: &str) -> String {
-    let test_base = oauth_test_base_url();
-    oauth_provider_url_with_test_base(test_base.as_deref(), provider, endpoint, production_url)
-}
-
-fn oauth_provider_url_with_test_base(
-    test_base: Option<&str>,
-    provider: &str,
-    endpoint: &str,
-    production_url: &str,
-) -> String {
-    test_base
-        .map(str::trim)
-        .map(|base| base.trim_end_matches('/'))
-        .filter(|base| !base.is_empty())
-        .map(|base| format!("{base}/{provider}/{endpoint}"))
-        .unwrap_or_else(|| production_url.to_string())
-}
-
 fn parse_web_oauth_urls(
     config: &OAuthConfig,
     redirect_url: &str,
@@ -123,10 +85,10 @@ fn token_exchange_error_message(provider: &str, detail: &str) -> String {
     let detail_lower = detail.to_ascii_lowercase();
     if detail_lower.contains("client_secret is missing") {
         if provider.eq_ignore_ascii_case("outlook") {
-            return "Token exchange failed: Microsoft rejected this OAuth app because it requires a client secret. Set MICROSOFT_CLIENT_SECRET in .env and restart Pebble Web.".to_string();
+            return "Token exchange failed: Microsoft rejected this OAuth app because it requires a client secret. Set MICROSOFT_CLIENT_SECRET in the service environment and restart Pebble Web.".to_string();
         }
         if provider.eq_ignore_ascii_case("gmail") {
-            return "Token exchange failed: Google rejected this OAuth app because it requires a client secret. Set GOOGLE_CLIENT_SECRET in .env and restart Pebble Web.".to_string();
+            return "Token exchange failed: Google rejected this OAuth app because it requires a client secret. Set GOOGLE_CLIENT_SECRET in the service environment and restart Pebble Web.".to_string();
         }
     }
     format!("Token exchange failed: {detail}")
@@ -346,8 +308,12 @@ pub(crate) async fn start_oauth_flow(state: AppStateRef, args: Value) -> Result<
         .map_err(|e| ApiError::BadRequest(format!("invalid complete_oauth_flow args: {e}")))?;
     pebble_store::accounts::validate_sync_range_days(args.sync_range_days)?;
     let provider = normalize_provider(&args.provider).map_err(ApiError::BadRequest)?;
-    let redirect_url = oauth_redirect_url().map_err(ApiError::BadRequest)?;
-    let config = oauth_config_for_provider(&provider).map_err(ApiError::BadRequest)?;
+    let redirect_url = state
+        .config
+        .oauth
+        .redirect_url()
+        .map_err(ApiError::BadRequest)?;
+    let config = state.config.oauth.for_provider(&provider)?;
     let account_proxy = proxy_from_parts(args.proxy_host, args.proxy_port)?;
     let effective_proxy = match account_proxy.clone() {
         Some(proxy) => Some(proxy),
@@ -465,17 +431,36 @@ pub(crate) async fn oauth_callback(
             .await;
         }
     };
-    let identity =
-        match fetch_mailbox_identity(&pending.provider, &tokens.access_token, &pending.network)
-            .await
-        {
-            Ok(identity) => identity,
-            Err(error) => {
-                return callback_page_flow_error(&state, state_key, error.to_string()).await;
-            }
-        };
+    let auth = ResolvedOAuthAuth {
+        tokens: OAuthTokens {
+            access_token: tokens.access_token.clone(),
+            refresh_token: tokens.refresh_token.clone(),
+            expires_at: tokens.expires_at,
+            scopes: tokens.scopes.clone(),
+        },
+        proxy: pending.network.proxy.clone(),
+    };
+    let identity = match fetch_mailbox_identity(&state, &pending.provider, &auth).await {
+        Ok(identity) => identity,
+        Err(error) => {
+            return callback_page_flow_error(&state, state_key, error.to_string()).await;
+        }
+    };
 
-    let account = match persist_oauth_account(&state, &pending, &tokens, identity).await {
+    let account = match persist_oauth_account(
+        &state,
+        pending.provider,
+        pending.display_name,
+        pending.account_label,
+        pending.sync_range_days,
+        ResolvedOAuthAuth {
+            tokens: auth.tokens,
+            proxy: pending.account_proxy,
+        },
+        identity,
+    )
+    .await
+    {
         Ok(account) => account,
         Err(error) => {
             return callback_page_flow_error(&state, state_key, error).await;
@@ -493,190 +478,6 @@ pub(crate) async fn oauth_callback(
     callback_page_success(&account)
 }
 
-async fn persist_oauth_account(
-    state: &AppStateRef,
-    pending: &PendingOAuth,
-    tokens: &TokenPair,
-    identity: pebble_core::OAuthMailboxIdentity,
-) -> Result<Account, String> {
-    let provider = pending.provider.clone();
-    let email = identity.email.clone();
-    let display_name = if provider == "gmail" && !pending.display_name.trim().is_empty() {
-        pending.display_name.trim().to_owned()
-    } else {
-        identity
-            .display_name
-            .clone()
-            .unwrap_or_else(|| pending.display_name.clone())
-    };
-    pebble_mail::sender::sender_mailbox(&pebble_core::EmailAddress {
-        name: Some(display_name.clone()),
-        address: email.clone(),
-    })
-    .map_err(|error| error.to_string())?;
-    let account_label =
-        pebble_store::accounts::normalize_account_label(pending.account_label.as_deref())
-            .map_err(|error| error.to_string())?;
-    let account_proxy = pending.account_proxy.clone();
-    let sync_range_days = pending.sync_range_days;
-    let oauth_tokens = OAuthTokens {
-        access_token: tokens.access_token.clone(),
-        refresh_token: tokens.refresh_token.clone(),
-        expires_at: tokens.expires_at,
-        scopes: tokens.scopes.clone(),
-    };
-    let store = state.store.clone();
-    let crypto = state.crypto.clone();
-    let provider_type = provider_type(&provider).map_err(|e| e.to_string())?;
-    run_blocking(move || {
-        let accounts = store.list_accounts()?;
-        let now = now_timestamp();
-        let color = Some(default_account_color(&accounts, &email));
-        let account = Account {
-            account_label,
-            provider_display_name: identity.display_name.clone(),
-            id: new_id(),
-            email,
-            display_name,
-            color,
-            provider: provider_type,
-            created_at: now,
-            updated_at: now,
-        };
-        store.insert_account(&account)?;
-        let result = (|| -> Result<(), PebbleError> {
-            store.apply_verified_oauth_identity(&account.id, &account.email, &identity, false)?;
-            let stored = crate::commands::oauth::StoredOAuthAuthData::from_tokens(
-                oauth_tokens,
-                account_proxy,
-            );
-            crate::commands::oauth::persist_stored_oauth_auth_data_raw(
-                &crypto,
-                &store,
-                &account.id,
-                &stored,
-            )?;
-            store.update_sync_state(&account.id, |sync_state| {
-                sync_state.provider = Some(provider.clone());
-                sync_state.sync_range_days = sync_range_days;
-                sync_state.sync_since =
-                    pebble_store::accounts::sync_range_cutoff(sync_range_days, now);
-            })?;
-            Ok(())
-        })();
-        if let Err(error) = result {
-            let _ = store.delete_account(&account.id);
-            return Err(error);
-        }
-        Ok(account)
-    })
-    .await
-    .map_err(|error| format!("OAuth account persistence failed: {error:?}"))
-}
-
-fn non_empty_json_string<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
-    value[field]
-        .as_str()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-}
-
-fn parse_userinfo(
-    provider: &str,
-    response: &serde_json::Value,
-) -> Result<(String, String), PebbleError> {
-    let provider = provider.to_lowercase();
-    let email = match provider.as_str() {
-        "gmail" => non_empty_json_string(response, "email"),
-        "outlook" => non_empty_json_string(response, "mail")
-            .or_else(|| non_empty_json_string(response, "userPrincipalName")),
-        _ => return Err(PebbleError::UnsupportedProvider(provider)),
-    }
-    .ok_or_else(|| {
-        PebbleError::OAuth(format!(
-            "{provider} user profile did not include a mailbox address"
-        ))
-    })?;
-
-    let name = match provider.as_str() {
-        "outlook" => non_empty_json_string(response, "displayName")
-            .or_else(|| non_empty_json_string(response, "name")),
-        _ => non_empty_json_string(response, "name")
-            .or_else(|| non_empty_json_string(response, "displayName")),
-    }
-    .unwrap_or_default();
-
-    Ok((email.to_string(), name.to_string()))
-}
-
-fn parse_mailbox_identity(
-    provider: &str,
-    profile: &serde_json::Value,
-) -> Result<pebble_core::OAuthMailboxIdentity, PebbleError> {
-    let subject = non_empty_json_string(profile, "id").ok_or_else(|| {
-        PebbleError::Validation("The provider did not return a stable mailbox identity".into())
-    })?;
-    // A UPN may be an external login. It is not sufficient for sending or repairing a mailbox.
-    let (email_field, _name_field) = match provider {
-        "outlook" => ("mail", "displayName"),
-        "gmail" => ("email", "name"),
-        _ => return Err(PebbleError::UnsupportedProvider(provider.into())),
-    };
-    let email = non_empty_json_string(profile, email_field).ok_or_else(|| {
-        PebbleError::Validation("The provider could not confirm the actual mailbox address. The saved account was not changed.".into())
-    })?;
-    if provider == "gmail"
-        && profile
-            .get("verified_email")
-            .and_then(serde_json::Value::as_bool)
-            == Some(false)
-    {
-        return Err(PebbleError::Validation(
-            "The mailbox address is not verified".into(),
-        ));
-    }
-    let (_, parsed_name) = parse_userinfo(provider, profile)?;
-    let identity = pebble_core::OAuthMailboxIdentity {
-        subject: format!("{provider}:{subject}"),
-        email: email.to_owned(),
-        display_name: (!parsed_name.is_empty()).then_some(parsed_name),
-    };
-    pebble_mail::sender::sender_mailbox(&pebble_core::EmailAddress {
-        name: identity.display_name.clone(),
-        address: identity.email.clone(),
-    })?;
-    Ok(identity)
-}
-
-pub(crate) async fn fetch_mailbox_identity(
-    provider: &str,
-    access_token: &str,
-    network: &OAuthNetworkConfig,
-) -> Result<pebble_core::OAuthMailboxIdentity, PebbleError> {
-    let default_url = match provider {
-        "gmail" => "https://www.googleapis.com/oauth2/v2/userinfo",
-        "outlook" => {
-            "https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName,displayName"
-        }
-        _ => return Err(PebbleError::UnsupportedProvider(provider.into())),
-    };
-    let url = oauth_provider_url(provider, "userinfo", default_url);
-    let client = build_http_client(network)
-        .map_err(|e| PebbleError::Network(format!("Mailbox verification failed: {e}")))?;
-    let profile: Value = client
-        .get(url)
-        .bearer_auth(access_token)
-        .send()
-        .await
-        .map_err(|e| PebbleError::Network(format!("Mailbox verification failed: {e}")))?
-        .error_for_status()
-        .map_err(|e| PebbleError::Network(format!("Mailbox verification failed: {e}")))?
-        .json()
-        .await
-        .map_err(|e| PebbleError::Network(format!("Mailbox profile was invalid: {e}")))?;
-    parse_mailbox_identity(provider, &profile)
-}
-
 fn normalize_provider(provider: &str) -> Result<String, String> {
     let normalized = provider.to_ascii_lowercase();
     if matches!(normalized.as_str(), "gmail" | "outlook") {
@@ -684,193 +485,6 @@ fn normalize_provider(provider: &str) -> Result<String, String> {
     } else {
         Err(format!("Unknown OAuth provider: {provider}"))
     }
-}
-
-fn provider_type(provider: &str) -> Result<ProviderType, PebbleError> {
-    match provider {
-        "gmail" => Ok(ProviderType::Gmail),
-        "outlook" => Ok(ProviderType::Outlook),
-        _ => Err(PebbleError::UnsupportedProvider(provider.to_string())),
-    }
-}
-
-fn dotenv_lookup_from_str(contents: &str, key: &str) -> Option<String> {
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        let Some((name, value)) = line.split_once('=') else {
-            continue;
-        };
-        if name.trim() != key {
-            continue;
-        }
-
-        let value = value.trim();
-        let unquoted = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-            .unwrap_or(value);
-        return Some(unquoted.to_string());
-    }
-    None
-}
-
-fn dotenv_contents() -> Option<String> {
-    let mut candidates = Vec::new();
-    if let Ok(current_dir) = std::env::current_dir() {
-        candidates.push(current_dir.join(".env"));
-        candidates.push(current_dir.join("..").join(".env"));
-    }
-    candidates.push(std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(".env"));
-    candidates.push(
-        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join(".env"),
-    );
-
-    candidates
-        .into_iter()
-        .find_map(|path| std::fs::read_to_string(path).ok())
-}
-
-fn web_config_value_from_sources(
-    key: &str,
-    env_value: Option<&str>,
-    dotenv_contents: Option<&str>,
-    compile_value: Option<&str>,
-    placeholder: &str,
-) -> String {
-    env_value
-        .filter(|value| !is_placeholder(value))
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            dotenv_contents
-                .and_then(|contents| dotenv_lookup_from_str(contents, key))
-                .filter(|value| !is_placeholder(value))
-        })
-        .or_else(|| {
-            compile_value
-                .filter(|value| !is_placeholder(value))
-                .map(ToOwned::to_owned)
-        })
-        .unwrap_or_else(|| placeholder.to_string())
-}
-
-fn web_config_value(key: &str, compile_value: Option<&str>, placeholder: &str) -> String {
-    let env_value = std::env::var(key).ok();
-    let dotenv = dotenv_contents();
-    web_config_value_from_sources(
-        key,
-        env_value.as_deref(),
-        dotenv.as_deref(),
-        compile_value,
-        placeholder,
-    )
-}
-
-fn web_config_optional_value(key: &str, compile_value: Option<&str>) -> Option<String> {
-    let value = web_config_value(key, compile_value, "");
-    if is_placeholder(&value) {
-        None
-    } else {
-        Some(value)
-    }
-}
-
-pub(crate) fn gmail_oauth_config() -> OAuthConfig {
-    OAuthConfig {
-        client_id: web_config_value(
-            "GOOGLE_CLIENT_ID",
-            option_env!("GOOGLE_CLIENT_ID"),
-            "GOOGLE_CLIENT_ID_PLACEHOLDER",
-        ),
-        client_secret: web_config_optional_value(
-            "GOOGLE_CLIENT_SECRET",
-            option_env!("GOOGLE_CLIENT_SECRET"),
-        ),
-        auth_url: oauth_provider_url(
-            "gmail",
-            "authorize",
-            "https://accounts.google.com/o/oauth2/v2/auth",
-        ),
-        token_url: oauth_provider_url("gmail", "token", "https://oauth2.googleapis.com/token"),
-        scopes: vec![
-            "https://mail.google.com/".to_string(),
-            "https://www.googleapis.com/auth/userinfo.email".to_string(),
-            "https://www.googleapis.com/auth/userinfo.profile".to_string(),
-        ],
-        redirect_port: 0,
-    }
-}
-
-pub(crate) fn outlook_oauth_config() -> OAuthConfig {
-    OAuthConfig {
-        client_id: web_config_value(
-            "MICROSOFT_CLIENT_ID",
-            option_env!("MICROSOFT_CLIENT_ID"),
-            "MICROSOFT_CLIENT_ID_PLACEHOLDER",
-        ),
-        client_secret: web_config_optional_value(
-            "MICROSOFT_CLIENT_SECRET",
-            option_env!("MICROSOFT_CLIENT_SECRET"),
-        ),
-        auth_url: oauth_provider_url(
-            "outlook",
-            "authorize",
-            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-        ),
-        token_url: oauth_provider_url(
-            "outlook",
-            "token",
-            "https://login.microsoftonline.com/common/oauth2/v2.0/token",
-        ),
-        scopes: vec![
-            "https://graph.microsoft.com/Mail.ReadWrite".to_string(),
-            "https://graph.microsoft.com/Mail.Send".to_string(),
-            "https://graph.microsoft.com/User.Read".to_string(),
-            "offline_access".to_string(),
-        ],
-        redirect_port: 0,
-    }
-}
-
-fn oauth_config_for_provider(provider: &str) -> Result<OAuthConfig, String> {
-    let config = match provider {
-        "gmail" => gmail_oauth_config(),
-        "outlook" => outlook_oauth_config(),
-        _ => return Err(format!("unsupported OAuth provider: {provider}")),
-    };
-    if is_placeholder(&config.client_id) {
-        return Err(format!(
-            "OAuth client_id for '{provider}' is not configured. Set the appropriate environment variable before starting the OAuth flow."
-        ));
-    }
-    Ok(config)
-}
-
-fn oauth_redirect_url() -> Result<String, String> {
-    let value = web_config_value(
-        "PEBBLE_OAUTH_REDIRECT_URL",
-        option_env!("PEBBLE_OAUTH_REDIRECT_URL"),
-        "",
-    );
-    if value.trim().is_empty() {
-        return Err("PEBBLE_OAUTH_REDIRECT_URL is required for Web OAuth".to_string());
-    }
-    let url = Url::parse(&value).map_err(|e| format!("invalid PEBBLE_OAUTH_REDIRECT_URL: {e}"))?;
-    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
-        return Err("PEBBLE_OAUTH_REDIRECT_URL must be an absolute HTTP(S) URL".to_string());
-    }
-    if url.path() != CALLBACK_PATH {
-        return Err(format!(
-            "PEBBLE_OAUTH_REDIRECT_URL must end with {CALLBACK_PATH}"
-        ));
-    }
-    Ok(value)
 }
 
 fn proxy_from_parts(
@@ -895,14 +509,6 @@ fn proxy_from_parts(
             "OAuth proxy host is required when proxy port is set".to_string(),
         )),
     }
-}
-
-fn is_placeholder(value: &str) -> bool {
-    let value = value.trim();
-    value.is_empty()
-        || value.eq_ignore_ascii_case("YOUR_CLIENT_ID")
-        || value.eq_ignore_ascii_case("YOUR_CLIENT_SECRET")
-        || value.ends_with("_PLACEHOLDER")
 }
 
 fn constant_time_eq(left: &str, right: &str) -> bool {
@@ -950,6 +556,7 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
     use http_body_util::BodyExt;
+    use url::Url;
 
     struct TestState {
         state: AppStateRef,
@@ -972,6 +579,7 @@ mod tests {
             jwt_secret: "oauth-test-jwt-secret-with-at-least-32-characters".to_string(),
             sync_interval_secs: 300,
             static_dir: data_dir.join("static"),
+            oauth: Default::default(),
         };
         TestState {
             state: crate::state::AppState::init(config).unwrap(),
@@ -1018,7 +626,7 @@ mod tests {
         let key = insert_pending_flow(state, now_timestamp()).await;
         let mut pending = state.oauth_pending.lock().await.remove(&key).unwrap();
         pending.sync_range_days = Some(90);
-        let tokens = TokenPair {
+        let tokens = OAuthTokens {
             access_token: "controlled-access".into(),
             refresh_token: Some("controlled-refresh".into()),
             expires_at: None,
@@ -1029,9 +637,20 @@ mod tests {
             email: "controlled@example.test".into(),
             display_name: None,
         };
-        let account = persist_oauth_account(state, &pending, &tokens, identity)
-            .await
-            .unwrap();
+        let account = persist_oauth_account(
+            state,
+            pending.provider,
+            pending.display_name,
+            pending.account_label,
+            pending.sync_range_days,
+            ResolvedOAuthAuth {
+                tokens,
+                proxy: pending.account_proxy,
+            },
+            identity,
+        )
+        .await
+        .unwrap();
         let sync = state.store.get_sync_state(&account.id).unwrap().unwrap();
         assert_eq!(sync.sync_range_days, Some(90));
         assert_eq!(sync.sync_since.unwrap() % 86400, 0);
@@ -1095,37 +714,6 @@ mod tests {
         assert_eq!(
             scopes,
             std::collections::HashSet::from(["mail.read", "offline_access"])
-        );
-    }
-
-    #[test]
-    fn controllable_oauth_base_only_replaces_provider_endpoints() {
-        assert_eq!(
-            oauth_provider_url_with_test_base(
-                Some(" http://127.0.0.1:9091/ "),
-                "gmail",
-                "token",
-                "https://oauth2.googleapis.com/token",
-            ),
-            "http://127.0.0.1:9091/gmail/token"
-        );
-        assert_eq!(
-            oauth_provider_url_with_test_base(
-                None,
-                "outlook",
-                "authorize",
-                "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-            ),
-            "https://login.microsoftonline.com/common/oauth2/v2.0/authorize"
-        );
-        assert_eq!(
-            oauth_provider_url_with_test_base(
-                Some("  "),
-                "gmail",
-                "userinfo",
-                "https://www.googleapis.com/oauth2/v2/userinfo",
-            ),
-            "https://www.googleapis.com/oauth2/v2/userinfo"
         );
     }
 
@@ -1253,11 +841,5 @@ mod tests {
         .await;
         let replay_body = replay.into_body().collect().await.unwrap().to_bytes();
         assert!(String::from_utf8_lossy(&replay_body).contains("invalid, expired, or already used"));
-    }
-
-    #[cfg(not(debug_assertions))]
-    #[test]
-    fn release_build_ignores_oauth_test_base_url() {
-        assert_eq!(oauth_test_base_url(), None);
     }
 }

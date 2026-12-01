@@ -1,7 +1,10 @@
-use pebble_core::{now_timestamp, HttpProxyConfig, OAuthTokens, PebbleError, ProviderType};
+use crate::account_colors::default_account_color;
+use pebble_core::{
+    new_id, now_timestamp, Account, HttpProxyConfig, OAuthTokens, PebbleError, ProviderType,
+};
 use pebble_crypto::CryptoService;
 use pebble_mail::gmail_sync::TokenRefresher;
-use pebble_oauth::{OAuthConfig, OAuthManager, OAuthNetworkConfig};
+use pebble_oauth::{build_http_client, OAuthConfig, OAuthManager, OAuthNetworkConfig};
 use pebble_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -77,52 +80,6 @@ fn ensure_oauth_account_provider(state: &AppState, account_id: &str) -> Result<(
             provider_slug(&account.provider).to_string(),
         ))
     }
-}
-
-pub(crate) fn gmail_oauth_config() -> OAuthConfig {
-    crate::oauth::gmail_oauth_config()
-}
-
-pub(crate) fn outlook_oauth_config() -> OAuthConfig {
-    crate::oauth::outlook_oauth_config()
-}
-
-fn is_placeholder(value: &str) -> bool {
-    let v = value.trim();
-    v.is_empty()
-        || v.eq_ignore_ascii_case("YOUR_CLIENT_ID")
-        || v.eq_ignore_ascii_case("YOUR_CLIENT_SECRET")
-        || v.ends_with("_PLACEHOLDER")
-}
-
-fn validate_oauth_config(config: &OAuthConfig, provider: &str) -> Result<(), PebbleError> {
-    if is_placeholder(&config.client_id) {
-        return Err(PebbleError::Internal(format!(
-            "OAuth client_id for '{provider}' is not configured. Set the appropriate environment variable before starting the OAuth flow."
-        )));
-    }
-    if let Some(secret) = &config.client_secret {
-        if is_placeholder(secret) {
-            return Err(PebbleError::Internal(format!(
-                "OAuth client_secret for '{provider}' is not configured. Set the appropriate environment variable before starting the OAuth flow."
-            )));
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn config_for_provider(provider: &str) -> Result<OAuthConfig, PebbleError> {
-    let config = match provider.to_lowercase().as_str() {
-        "gmail" => gmail_oauth_config(),
-        "outlook" => outlook_oauth_config(),
-        _ => {
-            return Err(PebbleError::UnsupportedProvider(format!(
-                "Unknown OAuth provider: {provider}"
-            )))
-        }
-    };
-    validate_oauth_config(&config, provider)?;
-    Ok(config)
 }
 
 fn persist_oauth_tokens(
@@ -363,7 +320,13 @@ pub(crate) async fn ensure_account_oauth_auth(
 
     if needs_refresh {
         let refresh_token = tokens.refresh_token.clone().unwrap_or_default();
-        let manager = OAuthManager::new_with_network(config_for_provider(provider)?, network);
+        let manager = OAuthManager::new_with_network(
+            state
+                .config
+                .oauth
+                .for_provider(&provider.to_ascii_lowercase())?,
+            network,
+        );
         let token_pair = manager
             .refresh_token(&refresh_token)
             .await
@@ -519,7 +482,7 @@ async fn inspect_oauth_identity(
         tokens: stored.tokens(),
         proxy: effective_oauth_proxy(&state.crypto, &state.store, &stored)?,
     };
-    let identity = fetch_mailbox_identity(provider_slug(&account.provider), &auth).await?;
+    let identity = fetch_mailbox_identity(state, provider_slug(&account.provider), &auth).await?;
     if let Some(expected) = expected {
         if expected.account_id != account_id
             || expected.previous_email != account.email
@@ -563,16 +526,187 @@ pub async fn apply_oauth_identity(state: AppStateRef, args: Value) -> Result<Val
     serde_json::to_value(account).map_err(ApiError::from_serialize)
 }
 
+fn non_empty_json_string<'a>(value: &'a Value, field: &str) -> Option<&'a str> {
+    value[field]
+        .as_str()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn parse_userinfo(
+    provider: &str,
+    response: &serde_json::Value,
+) -> Result<(String, String), PebbleError> {
+    let provider = provider.to_lowercase();
+    let email = match provider.as_str() {
+        "gmail" => non_empty_json_string(response, "email"),
+        "outlook" => non_empty_json_string(response, "mail")
+            .or_else(|| non_empty_json_string(response, "userPrincipalName")),
+        _ => return Err(PebbleError::UnsupportedProvider(provider)),
+    }
+    .ok_or_else(|| {
+        PebbleError::OAuth(format!(
+            "{provider} user profile did not include a mailbox address"
+        ))
+    })?;
+
+    let name = match provider.as_str() {
+        "outlook" => non_empty_json_string(response, "displayName")
+            .or_else(|| non_empty_json_string(response, "name")),
+        _ => non_empty_json_string(response, "name")
+            .or_else(|| non_empty_json_string(response, "displayName")),
+    }
+    .unwrap_or_default();
+
+    Ok((email.to_string(), name.to_string()))
+}
+
+fn parse_mailbox_identity(
+    provider: &str,
+    profile: &serde_json::Value,
+) -> Result<pebble_core::OAuthMailboxIdentity, PebbleError> {
+    let subject = non_empty_json_string(profile, "id").ok_or_else(|| {
+        PebbleError::Validation("The provider did not return a stable mailbox identity".into())
+    })?;
+    // A UPN may be an external login. It is not sufficient for sending or repairing a mailbox.
+    let (email_field, _name_field) = match provider {
+        "outlook" => ("mail", "displayName"),
+        "gmail" => ("email", "name"),
+        _ => return Err(PebbleError::UnsupportedProvider(provider.into())),
+    };
+    let email = non_empty_json_string(profile, email_field).ok_or_else(|| {
+        PebbleError::Validation("The provider could not confirm the actual mailbox address. The saved account was not changed.".into())
+    })?;
+    if provider == "gmail"
+        && profile
+            .get("verified_email")
+            .and_then(serde_json::Value::as_bool)
+            == Some(false)
+    {
+        return Err(PebbleError::Validation(
+            "The mailbox address is not verified".into(),
+        ));
+    }
+    let (_, parsed_name) = parse_userinfo(provider, profile)?;
+    let identity = pebble_core::OAuthMailboxIdentity {
+        subject: format!("{provider}:{subject}"),
+        email: email.to_owned(),
+        display_name: (!parsed_name.is_empty()).then_some(parsed_name),
+    };
+    pebble_mail::sender::sender_mailbox(&pebble_core::EmailAddress {
+        name: identity.display_name.clone(),
+        address: identity.email.clone(),
+    })?;
+    Ok(identity)
+}
+
 pub(crate) async fn fetch_mailbox_identity(
+    state: &AppState,
     provider: &str,
     auth: &ResolvedOAuthAuth,
 ) -> Result<pebble_core::OAuthMailboxIdentity, PebbleError> {
-    crate::oauth::fetch_mailbox_identity(
-        provider,
-        &auth.tokens.access_token,
-        &OAuthNetworkConfig {
-            proxy: auth.proxy.clone(),
-        },
-    )
+    let default_url = match provider {
+        "gmail" => "https://www.googleapis.com/oauth2/v2/userinfo",
+        "outlook" => {
+            "https://graph.microsoft.com/v1.0/me?$select=id,mail,userPrincipalName,displayName"
+        }
+        _ => return Err(PebbleError::UnsupportedProvider(provider.into())),
+    };
+    let url = state
+        .config
+        .oauth
+        .provider_url(provider, "userinfo", default_url);
+    let network = OAuthNetworkConfig {
+        proxy: auth.proxy.clone(),
+    };
+    let client = build_http_client(&network)
+        .map_err(|e| PebbleError::Network(format!("Mailbox verification failed: {e}")))?;
+    let profile: Value = client
+        .get(url)
+        .bearer_auth(&auth.tokens.access_token)
+        .send()
+        .await
+        .map_err(|e| PebbleError::Network(format!("Mailbox verification failed: {e}")))?
+        .error_for_status()
+        .map_err(|e| PebbleError::Network(format!("Mailbox verification failed: {e}")))?
+        .json()
+        .await
+        .map_err(|e| PebbleError::Network(format!("Mailbox profile was invalid: {e}")))?;
+    parse_mailbox_identity(provider, &profile)
+}
+
+fn provider_type(provider: &str) -> Result<ProviderType, PebbleError> {
+    match provider {
+        "gmail" => Ok(ProviderType::Gmail),
+        "outlook" => Ok(ProviderType::Outlook),
+        _ => Err(PebbleError::UnsupportedProvider(provider.to_string())),
+    }
+}
+
+pub(crate) async fn persist_oauth_account(
+    state: &AppStateRef,
+    provider: String,
+    requested_display_name: String,
+    account_label: Option<String>,
+    sync_range_days: Option<u32>,
+    auth: ResolvedOAuthAuth,
+    identity: pebble_core::OAuthMailboxIdentity,
+) -> Result<Account, String> {
+    let email = identity.email.clone();
+    let display_name = if provider == "gmail" && !requested_display_name.trim().is_empty() {
+        requested_display_name.trim().to_owned()
+    } else {
+        identity
+            .display_name
+            .clone()
+            .unwrap_or_else(|| requested_display_name.clone())
+    };
+    pebble_mail::sender::sender_mailbox(&pebble_core::EmailAddress {
+        name: Some(display_name.clone()),
+        address: email.clone(),
+    })
+    .map_err(|error| error.to_string())?;
+    let account_label = pebble_store::accounts::normalize_account_label(account_label.as_deref())
+        .map_err(|error| error.to_string())?;
+    let account_proxy = auth.proxy;
+    let oauth_tokens = auth.tokens;
+    let store = state.store.clone();
+    let crypto = state.crypto.clone();
+    let provider_type = provider_type(&provider).map_err(|e| e.to_string())?;
+    run_blocking(move || {
+        let accounts = store.list_accounts()?;
+        let now = now_timestamp();
+        let color = Some(default_account_color(&accounts, &email));
+        let account = Account {
+            account_label,
+            provider_display_name: identity.display_name.clone(),
+            id: new_id(),
+            email,
+            display_name,
+            color,
+            provider: provider_type,
+            created_at: now,
+            updated_at: now,
+        };
+        store.insert_account(&account)?;
+        let result = (|| -> Result<(), PebbleError> {
+            store.apply_verified_oauth_identity(&account.id, &account.email, &identity, false)?;
+            let stored = StoredOAuthAuthData::from_tokens(oauth_tokens, account_proxy);
+            persist_stored_oauth_auth_data_raw(&crypto, &store, &account.id, &stored)?;
+            store.update_sync_state(&account.id, |sync_state| {
+                sync_state.provider = Some(provider.clone());
+                sync_state.sync_range_days = sync_range_days;
+                sync_state.sync_since =
+                    pebble_store::accounts::sync_range_cutoff(sync_range_days, now);
+            })?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let _ = store.delete_account(&account.id);
+            return Err(error);
+        }
+        Ok(account)
+    })
     .await
+    .map_err(|error| format!("OAuth account persistence failed: {error:?}"))
 }

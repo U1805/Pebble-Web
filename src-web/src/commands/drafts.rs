@@ -2,10 +2,8 @@ use crate::state::{AppState, AppStateRef};
 use pebble_core::{traits::DraftProvider, DraftMessage, EmailAddress, PebbleError, ProviderType};
 use tracing::warn;
 
-use super::attachments::{
-    cleanup_local_attachment_records, stage_local_attachment_records,
-    validate_staged_attachment_paths,
-};
+use super::attachments::{cleanup_staged_attachment_records, stage_local_attachment_records};
+use super::compose::validate_staged_attachment_paths;
 use super::messages::provider_dispatch::ConnectedProvider;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +200,62 @@ fn requires_remote_draft_delete(provider_type: Option<ProviderType>) -> bool {
         provider_type,
         Some(ProviderType::Gmail | ProviderType::Outlook)
     )
+}
+
+pub(crate) fn controlled_source_remote_id(
+    state: &AppState,
+    account_id: &str,
+    id: &str,
+) -> Result<Option<String>, PebbleError> {
+    let account = state
+        .store
+        .get_account(account_id)?
+        .ok_or_else(|| PebbleError::Validation("Draft account not found".into()))?;
+    let local = state.store.get_message(id)?;
+    if local.is_none()
+        && (!requires_remote_draft_delete(Some(account.provider.clone()))
+            || id.is_empty()
+            || id.len() > 1024
+            || id.chars().any(char::is_control))
+    {
+        return Err(PebbleError::Validation("Source draft not found".into()));
+    }
+    let provenance = resolve_editable_draft_provenance(state, account_id, Some(id))?;
+    // IMAP/POP drafts use device-local UUIDs; OAuth autosave returns a provider draft ID.
+    Ok(if requires_remote_draft_delete(Some(account.provider)) {
+        provenance.remote_id
+    } else {
+        None
+    })
+}
+
+pub(crate) async fn delete_controlled_source(
+    state: &AppState,
+    account_id: &str,
+    id: &str,
+    remote_id: Option<&str>,
+) -> Result<Vec<String>, PebbleError> {
+    let ids = state.store.scheduled_source_draft_ids(account_id)?;
+    let mut aliases = Vec::new();
+    for alias in ids {
+        if alias == id
+            || (remote_id.is_some()
+                && resolve_editable_draft_provenance(state, account_id, Some(&alias))?
+                    .remote_id
+                    .as_deref()
+                    == remote_id)
+        {
+            aliases.push(alias);
+        }
+    }
+    if let Some(remote) = remote_id {
+        delete_owned_draft(state, account_id.to_string(), remote.to_string()).await?;
+    }
+    for alias in &aliases {
+        delete_local_draft(state, alias)?;
+    }
+    aliases.push(id.to_string());
+    Ok(aliases)
 }
 
 fn resolve_draft_provenance(
@@ -403,6 +457,7 @@ fn load_draft_content(state: &AppState, draft_id: &str) -> Result<DraftContent, 
         .filter(|message| message.is_draft)
         .ok_or_else(|| PebbleError::Validation("Draft not found".into()))?;
     ensure_draft_editable(&state.store, draft_id)?;
+    crate::send_controls::ensure_source_draft_available(state, &message.account_id, draft_id)?;
     let attachments = state.store.list_attachments_by_message(draft_id)?;
     if attachments.iter().any(|attachment| {
         !attachment.is_inline
@@ -614,7 +669,7 @@ fn save_draft_locally(
             .store
             .replace_message_with_attachments(&msg, &folder_ids, &attachment_records)
     {
-        cleanup_local_attachment_records(&attachment_records);
+        cleanup_staged_attachment_records(&attachment_records);
         return Err(error);
     }
     cleanup_unreferenced_local_attachment_paths(state, &previous_local_paths);
@@ -625,8 +680,16 @@ pub async fn delete_draft(
     state: AppStateRef,
     account_id: String,
     draft_id: String,
-) -> std::result::Result<(), PebbleError> {
-    let provenance = resolve_editable_draft_provenance(&state, &account_id, Some(&draft_id))?;
+) -> Result<(), PebbleError> {
+    delete_owned_draft(&state, account_id, draft_id).await
+}
+
+pub(crate) async fn delete_owned_draft(
+    state: &AppState,
+    account_id: String,
+    draft_id: String,
+) -> Result<(), PebbleError> {
+    let provenance = resolve_editable_draft_provenance(state, &account_id, Some(&draft_id))?;
     let provider_type = state.store.get_account(&account_id)?.map(|a| a.provider);
 
     if requires_remote_draft_delete(provider_type.clone()) {
@@ -636,7 +699,7 @@ pub async fn delete_draft(
                     "OAuth draft deletion requires a persisted account provider".to_string(),
                 )
             })?;
-            let conn = ConnectedProvider::connect(&state, &account_id, provider)
+            let conn = ConnectedProvider::connect(state, &account_id, provider)
                 .await
                 .map_err(|error| {
                     PebbleError::Network(format!(
@@ -650,7 +713,7 @@ pub async fn delete_draft(
     }
 
     if let Some(local_id) = provenance.local_id.as_deref() {
-        delete_local_draft(&state, local_id)?;
+        delete_local_draft(state, local_id)?;
     }
     Ok(())
 }
